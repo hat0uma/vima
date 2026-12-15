@@ -120,7 +120,18 @@ pub fn compute_row_layout(
                 bold: attr.bold,
                 italic: attr.italic,
             };
-            cell_w.max(fonts.measure_cluster_advance(role, style, &cell.text, dpi))
+            let advance = fonts.measure_cluster_advance(role, style, &cell.text, dpi);
+            // Like a terminal, let the glyph overhang into a following blank
+            // cell instead of pushing the rest of the row right. Gutter icons
+            // (fold/sign/statuscolumn, Nerd Font glyphs ~2 cells wide) are
+            // always followed by a blank; shifting only those rows broke the
+            // column alignment with the rows above and below.
+            let room = if cells.get(i + 1).is_some_and(|next| next.text == " ") {
+                cell_w
+            } else {
+                0.0
+            };
+            cell_w.max(advance - room)
         };
         x += width;
         col_x.push(x);
@@ -327,23 +338,39 @@ mod tests {
 
     #[test]
     fn only_unused_blanks_may_clip() {
-        let mut cells = row(&["①", " "]);
+        let mut cells = row(&["①", "B", " "]);
         assert!(layout(&cells, None, None, false).is_elastic);
-        assert!(!layout(&cells, Some(1), None, false).is_elastic);
-        assert!(!layout(&cells, None, Some(1..2), false).is_elastic);
-        cells[1].hl_id = 1;
+        assert!(!layout(&cells, Some(2), None, false).is_elastic);
+        assert!(!layout(&cells, None, Some(2..3), false).is_elastic);
+        cells[2].hl_id = 1;
         assert!(!layout(&cells, None, None, false).is_elastic);
     }
 
     #[test]
+    fn overhang_into_following_blank_keeps_columns() {
+        // A fold/sign icon followed by a blank must not shift the text after it.
+        let cells = row(&["①", " ", "B", "C"]);
+        assert_eq!(
+            layout(&cells, None, None, false).col_x,
+            [0., 10., 20., 30., 40.]
+        );
+        // Without a blank after it the row still expands (FR-1).
+        let cells = row(&["①", "B", " ", " "]);
+        assert_eq!(
+            layout(&cells, None, None, false).col_x,
+            [0., 16., 26., 36., 46.]
+        );
+    }
+
+    #[test]
     fn space_runs_compress_evenly_and_respect_floor() {
-        let cells = row(&["①", " ", " ", "B"]);
+        let cells = row(&["①", "B", " ", " ", "C"]);
         assert_eq!(
             layout(&cells, None, None, true).col_x,
-            [0., 16., 23., 30., 40.]
+            [0., 16., 26., 33., 40., 50.]
         );
-        assert!(!layout(&row(&["①", " ", "B"]), None, None, true).is_elastic);
-        assert!(!layout(&row(&["①", "①", "①", " ", " ", "B"]), None, None, true).is_elastic);
+        assert!(!layout(&row(&["①", "B", " ", "C"]), None, None, true).is_elastic);
+        assert!(!layout(&row(&["①", "①", "①", "①", " ", " ", "B"]), None, None, true).is_elastic);
     }
 
     #[test]
