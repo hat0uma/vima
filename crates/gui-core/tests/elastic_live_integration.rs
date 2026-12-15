@@ -114,7 +114,7 @@ fn editor(s: &RenderSnapshot) -> Option<&GridSnapshot> {
         .map(|g| &**g)
 }
 
-fn row_with<'a>(g: &'a GridSnapshot, needle: &str) -> Option<usize> {
+fn row_with(g: &GridSnapshot, needle: &str) -> Option<usize> {
     (0..g.rows).find(|&r| text(g, r).contains(needle))
 }
 
