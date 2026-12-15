@@ -1,32 +1,12 @@
-use super::{DefaultColors, HlTable, RowLayout, WidthEnvState, WidthPolicy, compute_row_layout};
+use super::{DefaultColors, HlTable};
 use crate::{
-    config::ElasticConfig,
     protocol::{FloatAnchor, GridLineCell, ModeInfo, PopupmenuItem, RedrawEvent},
     rpc::decode_nvim_ext_id,
 };
-use gui_platform::{DpiScale, FontMetrics, FontRole};
+use gui_platform::FontRole;
 use rmpv::Value;
 use std::collections::HashMap;
 use std::ops::Range;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum GridKind {
-    Editor,
-    Terminal,
-    Ui,
-    #[default]
-    Unknown,
-}
-
-impl GridKind {
-    fn font_role(self) -> FontRole {
-        match self {
-            Self::Terminal => FontRole::Terminal,
-            Self::Ui => FontRole::Ui,
-            Self::Editor | Self::Unknown => FontRole::Editor,
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GridCell {
@@ -45,35 +25,42 @@ impl Default for GridCell {
     }
 }
 
+/// The column under `x` pixels from the left edge of a row drawn with
+/// `cell_w` wide cells, clamped to the row. The right half of a double-width
+/// character (Neovim sends `["あ", ""]`) maps to its head column.
+pub fn col_at_x(cells: &[GridCell], x: f32, cell_w: f32) -> usize {
+    let last = cells.len().saturating_sub(1);
+    // `as` saturates: NaN and negative positions land on column 0.
+    let col = ((x / cell_w.max(1.0)) as usize).min(last);
+    if cells.get(col).is_some_and(|c| c.is_wide_continuation) {
+        col.saturating_sub(1)
+    } else {
+        col
+    }
+}
+
+/// Per-window metadata the runtime-lua SDK reports, used to pick a font.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WindowMeta {
     pub winid: i64,
-    pub bufnr: i64,
     pub buftype: String,
-    pub filetype: String,
-    pub is_float: bool,
-    pub is_external: bool,
-    pub tabpage: i64,
 }
 
 impl WindowMeta {
     pub fn from_value(value: &Value) -> Option<Self> {
         Some(Self {
             winid: decode_nvim_ext_id(&value["winid"])?,
-            bufnr: decode_nvim_ext_id(&value["bufnr"])?,
             buftype: value["buftype"].as_str()?.into(),
-            filetype: value["filetype"].as_str()?.into(),
-            is_float: value["is_float"].as_bool().unwrap_or(false),
-            is_external: value["is_external"].as_bool().unwrap_or(false),
-            tabpage: decode_nvim_ext_id(&value["tabpage"]).unwrap_or_default(),
         })
     }
 
-    fn kind(&self) -> GridKind {
+    /// `[font.terminal]` for terminal buffers, `[font.ui]` for special
+    /// buffers (help, quickfix, plugin panels), `[font.editor]` otherwise.
+    fn font_role(&self) -> FontRole {
         match self.buftype.as_str() {
-            "terminal" => GridKind::Terminal,
-            "" | "acwrite" => GridKind::Editor,
-            _ => GridKind::Ui,
+            "terminal" => FontRole::Terminal,
+            "" | "acwrite" => FontRole::Editor,
+            _ => FontRole::Ui,
         }
     }
 }
@@ -156,14 +143,10 @@ pub struct Grid {
     pub cells: Vec<GridCell>,
     pub wraps: Vec<bool>,
     pub dirty_rows: Vec<bool>,
-    pub row_layouts: Vec<RowLayout>,
     pub winid: Option<i64>,
-    pub kind: GridKind,
+    pub font_role: FontRole,
     pub position: GridPlacement,
-    pub strict_mono_override: Option<bool>,
     pub viewport: Option<Viewport>,
-    selections: HashMap<usize, Range<usize>>,
-    elastic: bool,
 }
 
 impl Grid {
@@ -175,18 +158,18 @@ impl Grid {
             cells: vec![],
             wraps: vec![],
             dirty_rows: vec![],
-            row_layouts: vec![],
             winid: None,
-            kind: GridKind::Unknown,
+            font_role: if id == 1 {
+                FontRole::Ui
+            } else {
+                FontRole::Editor
+            },
             position: if id == 1 {
                 GridPlacement::Root
             } else {
                 GridPlacement::Hidden
             },
-            strict_mono_override: None,
             viewport: None,
-            selections: HashMap::new(),
-            elastic: false,
         }
     }
 
@@ -195,18 +178,6 @@ impl Grid {
             return &[];
         }
         &self.cells[row * self.cols..(row + 1) * self.cols]
-    }
-
-    pub fn set_selection(&mut self, row: usize, cols: Option<Range<usize>>) {
-        if row >= self.rows || self.selections.get(&row) == cols.as_ref() {
-            return;
-        }
-        if let Some(cols) = cols {
-            self.selections.insert(row, cols);
-        } else {
-            self.selections.remove(&row);
-        }
-        self.dirty_rows[row] = true;
     }
 
     fn resize(&mut self, cols: usize, rows: usize) {
@@ -226,9 +197,7 @@ impl Grid {
         self.cols = cols;
         self.rows = rows;
         self.wraps.resize(rows, false);
-        self.row_layouts.resize_with(rows, RowLayout::default);
         self.dirty_rows = vec![true; rows];
-        self.selections.retain(|&row, _| row < rows);
     }
 
     fn line(&mut self, row: usize, mut col: usize, cells: Vec<GridLineCell>, wrap: bool) {
@@ -308,43 +277,25 @@ pub struct GridManager {
     pub mode_idx: usize,
     pub cursor_style_enabled: bool,
     pub styles: Vec<ModeInfo>,
-    pub options: HashMap<String, Value>,
     pub pending_restart: Option<(String, Value)>,
-    pub width_env: WidthEnvState,
-    pub config: ElasticConfig,
-    pub multigrid: bool,
-    /// Rows recomputed at the most recent flush, grouped by grid ID.
+    /// Rows changed at the most recent flush, grouped by grid ID.
     pub changed_rows: HashMap<u64, Vec<usize>>,
-    pub width_policy: WidthPolicy,
     pending: Vec<RedrawEvent>,
-    metrics: Option<(f32, DpiScale)>,
-    body_rows: Option<Range<usize>>,
-    whitespace_absorption: bool,
 }
 
 impl GridManager {
-    pub fn new(config: ElasticConfig, multigrid: bool) -> Self {
-        Self {
-            config,
-            multigrid,
-            ..Default::default()
-        }
-    }
-
     pub fn font_role_for_grid(&self, grid_id: u64) -> FontRole {
         self.grids
             .get(&grid_id)
-            .map_or(FontRole::Editor, |g| g.kind.font_role())
+            .map_or(FontRole::Editor, |g| g.font_role)
     }
 
     pub fn apply_grid_snapshot(&mut self, windows: Vec<WindowMeta>) {
         self.windows = windows.into_iter().map(|w| (w.winid, w)).collect();
-        self.classify();
     }
 
     pub fn apply_win_meta(&mut self, meta: WindowMeta) {
         self.windows.insert(meta.winid, meta);
-        self.classify();
     }
 
     pub fn apply_win_closed(&mut self, winid: i64) {
@@ -352,75 +303,32 @@ impl GridManager {
         for grid in self.grids.values_mut().filter(|g| g.winid == Some(winid)) {
             grid.winid = None;
             grid.viewport = None;
-            grid.strict_mono_override = None;
             if grid.id != 1 {
                 grid.position = GridPlacement::Hidden;
             }
         }
-        self.classify();
     }
 
-    pub fn apply_width_env(&mut self, env: WidthEnvState) {
-        self.width_env = env;
-    }
-
-    pub fn set_strict_mono(&mut self, grid_id: u64, strict: Option<bool>) {
-        if let Some(grid) = self.grids.get_mut(&grid_id) {
-            grid.strict_mono_override = strict;
-        }
-    }
-
-    pub fn set_filetype_strict_mono(&mut self, ft: String, strict: Option<bool>) {
-        self.width_policy.set_filetype_strict_mono(ft, strict);
-    }
-
-    /// Supply the known text-only interval when a single-grid host has custom
-    /// tabline, winbar, statusline or command-area dimensions.
-    pub fn set_body_rows(&mut self, rows: Option<Range<usize>>) {
-        if rows != self.body_rows {
-            self.body_rows = rows;
-            if let Some(root) = self.grids.get_mut(&1) {
-                root.dirty_rows.fill(true);
-            }
-        }
-    }
-
-    /// Also call after changing font specs without changing DPI or base width.
-    pub fn invalidate_layouts(&mut self) {
+    /// Give every grid the font of what it shows: the default grid (tabline,
+    /// statuslines, command line) and message grids use the UI font, window
+    /// grids follow their window's buffer. Returns true when a role changed.
+    pub fn classify(&mut self) -> bool {
+        let mut changed = false;
         for grid in self.grids.values_mut() {
-            grid.dirty_rows.fill(true);
-        }
-    }
-
-    fn classify(&mut self) {
-        for grid in self.grids.values_mut() {
-            if grid.id == 1 {
-                // A snapshot lists every window. Without independent grids, only
-                // a single unambiguous editing area is eligible for expansion.
-                grid.winid = if !self.multigrid && self.windows.len() == 1 {
-                    self.windows
-                        .values()
-                        .next()
-                        .filter(|w| !w.is_float && !w.is_external)
-                        .map(|w| w.winid)
-                } else {
-                    None
-                };
-            }
-            let kind = if (grid.id == 1 && self.multigrid)
-                || matches!(grid.position, GridPlacement::Message(_))
-            {
-                GridKind::Ui
+            let role = if grid.id == 1 || matches!(grid.position, GridPlacement::Message(_)) {
+                FontRole::Ui
             } else {
                 grid.winid
                     .and_then(|id| self.windows.get(&id))
-                    .map_or(GridKind::Unknown, WindowMeta::kind)
+                    .map_or(FontRole::Editor, WindowMeta::font_role)
             };
-            if kind != grid.kind {
-                grid.kind = kind;
+            if role != grid.font_role {
+                grid.font_role = role;
                 grid.dirty_rows.fill(true);
+                changed = true;
             }
         }
+        changed
     }
 
     /// Accept the payload of one runtime-lua notification for this connection.
@@ -433,7 +341,6 @@ impl GridManager {
         if payload["generation"].as_u64() != Some(generation) {
             return false;
         }
-        let winid = decode_nvim_ext_id(&payload["winid"]);
         match method {
             "vima_grid_snapshot" => {
                 let Some(windows) = payload["windows"].as_array() else {
@@ -455,46 +362,10 @@ impl GridManager {
                 self.apply_win_meta(meta);
             }
             "vima_win_closed" => {
-                let Some(id) = winid else { return false };
-                self.apply_win_closed(id);
-            }
-            "vima_width_env" => {
-                let (Some(ambiwidth), Some(count)) = (
-                    payload["ambiwidth"].as_str(),
-                    payload["cellwidths_count"].as_u64(),
-                ) else {
+                let Some(id) = decode_nvim_ext_id(&payload["winid"]) else {
                     return false;
                 };
-                self.apply_width_env(WidthEnvState {
-                    ambiwidth: ambiwidth.into(),
-                    cellwidths_count: count as usize,
-                });
-            }
-            "vima_strict_mono" => {
-                let enabled = payload["enabled"].as_bool();
-                match payload["scope"].as_str() {
-                    Some("filetype") => {
-                        let Some(ft) = payload["filetype"].as_str() else {
-                            return false;
-                        };
-                        let current = self.width_policy.strict_mono(None, ft, &self.config);
-                        self.set_filetype_strict_mono(ft.into(), Some(enabled.unwrap_or(!current)));
-                    }
-                    Some("grid") => {
-                        let Some(win) = winid else { return false };
-                        let Some(grid) = self.grids.values().find(|g| g.winid == Some(win)) else {
-                            return false;
-                        };
-                        let ft = self.windows.get(&win).map_or("", |w| w.filetype.as_str());
-                        let current = self.width_policy.strict_mono(
-                            grid.strict_mono_override,
-                            ft,
-                            &self.config,
-                        );
-                        self.set_strict_mono(grid.id, Some(enabled.unwrap_or(!current)));
-                    }
-                    _ => return false,
-                }
+                self.apply_win_closed(id);
             }
             _ => return false,
         }
@@ -502,18 +373,12 @@ impl GridManager {
     }
 
     /// Stage changes so even a partial redraw split across RPC notifications
-    /// cannot expose new cells with the previous frame's hit-test boundaries.
-    /// Returns true when the caller can present a committed frame.
-    pub fn apply_event(
-        &mut self,
-        event: RedrawEvent,
-        fonts: &mut dyn FontMetrics,
-        cell_w: f32,
-        dpi: DpiScale,
-    ) -> bool {
+    /// is never presented half-applied. Returns true when the caller can
+    /// present a committed frame.
+    pub fn apply_event(&mut self, event: RedrawEvent) -> bool {
         match event {
             RedrawEvent::Flush => {
-                self.flush(fonts, cell_w, dpi);
+                self.flush();
                 true
             }
             RedrawEvent::Restart {
@@ -535,133 +400,34 @@ impl GridManager {
         !self.pending.is_empty()
     }
 
-    fn body_rows_range(&self) -> Range<usize> {
-        self.body_rows.clone().unwrap_or_else(|| {
-            let option = |name: &str, default: u64| {
-                self.options
-                    .get(name)
-                    .and_then(Value::as_u64)
-                    .unwrap_or(default)
-            };
-            let tabline = usize::from(option("showtabline", 1) == 2);
-            let winbar = usize::from(
-                self.options
-                    .get("winbar")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty()),
-            );
-            let status = usize::from(option("laststatus", 2) >= 2);
-            let cmdheight = option("cmdheight", 1).max(1) as usize;
-            let rows = self.grids.get(&1).map_or(0, |g| g.rows);
-            tabline + winbar..rows.saturating_sub(status).saturating_sub(cmdheight)
-        })
-    }
-
-    fn sync_layout_params(&mut self, cell_w: f32, dpi: DpiScale) {
-        if self.metrics != Some((cell_w, dpi))
-            || self.whitespace_absorption != self.config.whitespace_absorption
-        {
-            self.metrics = Some((cell_w, dpi));
-            self.whitespace_absorption = self.config.whitespace_absorption;
-            self.invalidate_layouts();
-        }
-    }
-
-    fn recompute_dirty_layouts(
-        &mut self,
-        fonts: &mut dyn FontMetrics,
-        cell_w: f32,
-        dpi: DpiScale,
-        only_if_layout_changed: bool,
-    ) {
-        let body = self.body_rows_range();
-        for grid in self.grids.values_mut() {
-            let ft = grid
-                .winid
-                .and_then(|id| self.windows.get(&id))
-                .map_or("", |w| w.filetype.as_str());
-            let elastic = self.width_policy.should_use_elastic(
-                grid.kind,
-                grid.strict_mono_override,
-                ft,
-                &self.config,
-                &self.width_env,
-            );
-            if elastic != grid.elastic {
-                grid.elastic = elastic;
-                grid.dirty_rows.fill(true);
-            }
-            let cursor = self.cursor.filter(|c| c.grid == grid.id);
-            for row in 0..grid.rows {
-                if !grid.dirty_rows[row] {
-                    continue;
-                }
-                let allow = elastic && (grid.id != 1 || body.contains(&row));
-                let layout = compute_row_layout(
-                    grid.row(row),
-                    &self.hl_table,
-                    fonts,
-                    grid.kind.font_role(),
-                    cell_w,
-                    dpi,
-                    allow,
-                    cursor
-                        .filter(|c| c.row as usize == row)
-                        .map(|c| c.col as usize),
-                    grid.selections.get(&row).cloned(),
-                    self.whitespace_absorption,
-                );
-                let changed = !only_if_layout_changed || grid.row_layouts[row] != layout;
-                grid.row_layouts[row] = layout;
-                grid.dirty_rows[row] = false;
-                if changed {
-                    self.changed_rows.entry(grid.id).or_default().push(row);
-                }
-            }
-        }
-    }
-
-    pub fn flush(&mut self, fonts: &mut dyn FontMetrics, cell_w: f32, dpi: DpiScale) {
+    pub fn flush(&mut self) {
         let mut pending = std::mem::take(&mut self.pending);
         for event in pending.drain(..) {
             self.commit(event);
         }
         self.pending = pending;
         self.classify();
-        self.sync_layout_params(cell_w, dpi);
-        self.changed_rows.clear();
-        self.recompute_dirty_layouts(fonts, cell_w, dpi, false);
+        self.take_dirty_rows();
     }
 
-    /// Reclassify grids and recompute affected layouts after Lua metadata
-    /// notifications without flushing staged redraw events. Returns true when
-    /// any grid's font role or row boundaries changed.
-    pub fn flush_lua_changes(
-        &mut self,
-        fonts: &mut dyn FontMetrics,
-        cell_w: f32,
-        dpi: DpiScale,
-    ) -> bool {
-        let old_roles: HashMap<u64, FontRole> = self
-            .grids
-            .iter()
-            .map(|(&id, g)| (id, g.kind.font_role()))
-            .collect();
-        self.classify();
-        self.sync_layout_params(cell_w, dpi);
+    /// Move the dirty rows of every grid into `changed_rows`.
+    pub fn take_dirty_rows(&mut self) {
         self.changed_rows.clear();
-        self.recompute_dirty_layouts(fonts, cell_w, dpi, true);
-        let role_changed = self
-            .grids
-            .iter()
-            .any(|(id, g)| old_roles.get(id).copied() != Some(g.kind.font_role()));
-        !self.changed_rows.is_empty() || role_changed
+        for grid in self.grids.values_mut() {
+            let rows: Vec<usize> = grid
+                .dirty_rows
+                .iter()
+                .enumerate()
+                .filter_map(|(row, &dirty)| dirty.then_some(row))
+                .collect();
+            if !rows.is_empty() {
+                grid.dirty_rows.fill(false);
+                self.changed_rows.insert(grid.id, rows);
+            }
+        }
     }
 
     fn grid_mut(&mut self, id: u64) -> &mut Grid {
-        if id != 1 {
-            self.multigrid = true;
-        }
         self.grids.entry(id).or_insert_with(|| Grid::new(id))
     }
 
@@ -674,22 +440,6 @@ impl GridManager {
         g.position = placement;
     }
 
-    fn set_cursor(&mut self, next: Option<GridCursor>) {
-        if self.cursor == next {
-            return;
-        }
-        for c in [self.cursor, next].into_iter().flatten() {
-            if let Some(dirty) = self
-                .grids
-                .get_mut(&c.grid)
-                .and_then(|g| g.dirty_rows.get_mut(c.row as usize))
-            {
-                *dirty = true;
-            }
-        }
-        self.cursor = next;
-    }
-
     fn commit(&mut self, event: RedrawEvent) {
         use RedrawEvent as E;
         match event {
@@ -700,7 +450,9 @@ impl GridManager {
             } => self.grid_mut(grid).resize(width as usize, height as usize),
             E::DefaultColorsSet { fg, bg, sp } => {
                 self.hl_table.defaults = DefaultColors { fg, bg, sp };
-                self.invalidate_layouts();
+                for grid in self.grids.values_mut() {
+                    grid.dirty_rows.fill(true);
+                }
             }
             E::HlAttrDefine { id, attr } => {
                 if self.hl_table.attr(id) != attr {
@@ -740,14 +492,14 @@ impl GridManager {
             E::GridDestroy { grid } => {
                 self.grids.remove(&grid);
                 if self.cursor.is_some_and(|c| c.grid == grid) {
-                    self.set_cursor(None);
+                    self.cursor = None;
                 }
                 if self.popupmenu.as_ref().is_some_and(|p| p.grid == grid) {
                     self.popupmenu = None;
                 }
             }
             E::GridCursorGoto { grid, row, col } => {
-                self.set_cursor(Some(GridCursor { grid, row, col }))
+                self.cursor = Some(GridCursor { grid, row, col });
             }
             E::GridScroll {
                 grid,
@@ -778,24 +530,8 @@ impl GridManager {
                 self.mode = mode;
                 self.mode_idx = mode_idx;
             }
-            E::OptionSet { name, value } => {
-                if name == "ambiwidth"
-                    && let Some(aw) = value.as_str()
-                {
-                    self.width_env.ambiwidth = aw.to_owned();
-                }
-                if name == "guifont" || name == "guifontwide" {
-                    self.invalidate_layouts();
-                }
-                if matches!(
-                    name.as_str(),
-                    "showtabline" | "winbar" | "laststatus" | "cmdheight"
-                ) && let Some(root) = self.grids.get_mut(&1)
-                {
-                    root.dirty_rows.fill(true);
-                }
-                self.options.insert(name, value);
-            }
+            // 'guifont' is handled by the session before staging.
+            E::OptionSet { .. } => {}
             E::WinPos {
                 grid,
                 win,
@@ -857,7 +593,6 @@ impl GridManager {
                     g.position = GridPlacement::Hidden;
                     g.winid = None;
                     g.viewport = None;
-                    g.strict_mono_override = None;
                 }
             }
             E::MsgSetPos {
@@ -933,20 +668,16 @@ impl GridManager {
 mod tests {
     use super::*;
     use RedrawEvent as E;
-    use gui_platform::MockFontMetrics;
 
     fn meta(winid: i64, buftype: &str) -> WindowMeta {
         WindowMeta {
             winid,
-            bufnr: winid + 1,
             buftype: buftype.into(),
-            filetype: "rust".into(),
-            ..Default::default()
         }
     }
 
     fn apply(m: &mut GridManager, e: E) -> bool {
-        m.apply_event(e, &mut MockFontMetrics, 10., DpiScale::DEFAULT)
+        m.apply_event(e)
     }
 
     fn flush(m: &mut GridManager) {
@@ -994,27 +725,65 @@ mod tests {
         apply(m, line(grid, 0, 0, &["A", "①", "あ", "", "B"]));
     }
 
-    fn layout(m: &GridManager, id: u64, row: usize) -> &RowLayout {
-        &m.grids[&id].row_layouts[row]
+    fn text(m: &GridManager, grid: u64, row: usize) -> String {
+        m.grids[&grid]
+            .row(row)
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect()
+    }
+
+    fn cells(texts: &[&str]) -> Vec<GridCell> {
+        texts
+            .iter()
+            .map(|t| GridCell {
+                text: (*t).into(),
+                hl_id: 0,
+                is_wide_continuation: t.is_empty(),
+            })
+            .collect()
     }
 
     #[test]
-    fn t1_partial_update_scroll_and_resize_commit_atomically() {
+    fn x_maps_to_columns_by_integer_division() {
+        let row = cells(&["A", "あ", "", "B"]);
+        for (x, col) in [
+            (0.0, 0),
+            (9.9, 0),
+            (10.0, 1),
+            (19.9, 1),
+            (20.0, 1), // right half of あ -> its head
+            (29.9, 1),
+            (30.0, 3),
+            (39.9, 3),
+            (500.0, 3), // past the row: last column
+            (-5.0, 0),
+            (f32::NAN, 0),
+        ] {
+            assert_eq!(col_at_x(&row, x, 10.0), col, "x={x}");
+        }
+        assert_eq!(col_at_x(&[], 15.0, 10.0), 0);
+    }
+
+    #[test]
+    fn partial_update_scroll_and_resize_commit_at_flush() {
         let mut m = GridManager::default();
-        m.apply_win_meta(meta(1000, ""));
         split(&mut m, 2, 1000, 0);
         flush(&mut m);
-        assert_eq!(&layout(&m, 2, 0).col_x[..6], &[0., 10., 26., 36., 46., 56.]);
+        assert_eq!(text(&m, 2, 0), "A①あB ");
+        assert!(m.grids[&2].row(0)[3].is_wide_continuation);
+        // The grid_line inherits hl 5 from its first cell.
         assert_eq!(m.grids[&2].row(0)[3].hl_id, 5);
+        assert_eq!(m.changed_rows[&2], [0, 1, 2]);
         apply(&mut m, line(2, 0, 1, &["a"]));
+        // Staged, not committed, until the flush.
         assert_eq!(m.grids[&2].row(0)[1].text, "①");
-        assert_eq!(layout(&m, 2, 0).col_to_x(2), 26.);
         flush(&mut m);
-        assert_eq!(layout(&m, 2, 0).col_to_x(2), 20.);
+        assert_eq!(text(&m, 2, 0), "AaあB ");
         assert_eq!(m.changed_rows[&2], [0]);
         flush(&mut m);
         assert!(m.changed_rows.is_empty());
-        apply(&mut m, line(2, 1, 0, &["A", "①", "あ", "", "B"]));
+        apply(&mut m, line(2, 1, 0, &["x", "y"]));
         apply(
             &mut m,
             E::GridScroll {
@@ -1029,8 +798,7 @@ mod tests {
         );
         flush(&mut m);
         assert_eq!(m.changed_rows[&2], [0, 1]);
-        assert_eq!(layout(&m, 2, 0).col_to_x(4), 46.);
-        assert_eq!(layout(&m, 2, 1).col_to_x(4), 40.);
+        assert_eq!(&text(&m, 2, 0)[..2], "xy");
         assert_eq!(m.grids[&2].row(1)[1], GridCell::default());
         apply(
             &mut m,
@@ -1041,107 +809,61 @@ mod tests {
             },
         );
         flush(&mut m);
-        assert_eq!(layout(&m, 2, 0).col_x, [0., 10., 20., 30., 40., 50.]);
-        assert_eq!(m.grids[&2].row(0)[4].text, "B");
-        m.flush(&mut MockFontMetrics, 15., DpiScale::from_dpi(144));
         assert_eq!(m.changed_rows[&2], [0, 1]);
-        assert_eq!(layout(&m, 2, 0).col_to_x(4), 60.);
+        assert_eq!(text(&m, 2, 0), "xy   ");
     }
 
     #[test]
-    fn t2_editor_and_terminal_policies_and_metadata_changes() {
-        let mut m = GridManager::new(Default::default(), true);
+    fn grids_take_the_font_of_their_buffer() {
+        let mut m = GridManager::default();
         split(&mut m, 2, 1000, 0);
         split(&mut m, 3, 1001, 6);
-        flush(&mut m);
-        assert_eq!(m.grids[&2].kind, GridKind::Unknown);
-        assert!(!layout(&m, 2, 0).is_elastic);
-        m.apply_grid_snapshot(vec![meta(1000, ""), meta(1001, "terminal")]);
-        flush(&mut m);
-        assert!(layout(&m, 2, 0).is_elastic);
-        assert_eq!(m.font_role_for_grid(3), FontRole::Terminal);
-        assert_eq!(layout(&m, 3, 0).col_x, [0., 10., 20., 30., 40., 50., 60.]);
-        assert!(m.grids[&3].row(0)[3].is_wide_continuation);
-        assert_eq!(layout(&m, 3, 0).x_to_col(35., m.grids[&3].row(0)), Some(2));
-        m.set_strict_mono(2, Some(true));
-        m.set_strict_mono(3, Some(false));
-        flush(&mut m);
-        assert!(!layout(&m, 2, 0).is_elastic);
-        assert!(!layout(&m, 3, 0).is_elastic);
-        assert!(!m.changed_rows.contains_key(&3));
-        m.set_strict_mono(2, Some(false));
-        flush(&mut m);
-        assert!(layout(&m, 2, 0).is_elastic);
-        for (env, reason) in [
-            (
-                WidthEnvState {
-                    ambiwidth: "double".into(),
-                    cellwidths_count: 0,
-                },
-                "ambiwidth=double",
-            ),
-            (
-                WidthEnvState {
-                    cellwidths_count: 1,
-                    ..Default::default()
-                },
-                "setcellwidths()",
-            ),
-        ] {
-            m.apply_width_env(env);
-            flush(&mut m);
-            assert!(m.width_env.env_violation_reason().unwrap().contains(reason));
-            assert!(!layout(&m, 2, 0).is_elastic);
-            assert!(m.config.enabled);
-        }
-        m.apply_width_env(Default::default());
-        m.apply_win_meta(meta(1000, "terminal"));
-        m.apply_win_meta(meta(1001, ""));
-        flush(&mut m);
-        assert_eq!(m.font_role_for_grid(2), FontRole::Terminal);
-        assert!(!layout(&m, 2, 0).is_elastic);
-        assert!(layout(&m, 3, 0).is_elastic);
-        m.apply_win_closed(1000);
-        assert_eq!(m.grids[&2].winid, None);
-        apply(&mut m, E::GridDestroy { grid: 3 });
-        flush(&mut m);
-        assert!(!m.grids.contains_key(&3));
-    }
-
-    #[test]
-    fn shared_root_reserves_ui_and_disables_mixed_layout() {
-        let mut m = GridManager::default();
-        m.apply_win_meta(meta(10, ""));
         apply(
             &mut m,
             E::GridResize {
                 grid: 1,
-                width: 6,
+                width: 12,
                 height: 4,
             },
         );
-        for r in 0..4 {
-            apply(&mut m, line(1, r, 0, &["①"]));
-        }
         flush(&mut m);
-        assert!(layout(&m, 1, 0).is_elastic);
-        assert!(!layout(&m, 1, 2).is_elastic);
-        assert!(!layout(&m, 1, 3).is_elastic);
-        m.set_body_rows(Some(1..2));
+        // Before Lua reports the windows, window grids use the editor font.
+        assert_eq!(m.font_role_for_grid(1), FontRole::Ui);
+        assert_eq!(m.font_role_for_grid(2), FontRole::Editor);
+        assert_eq!(m.font_role_for_grid(3), FontRole::Editor);
+        m.apply_grid_snapshot(vec![meta(1000, ""), meta(1001, "terminal")]);
+        assert!(m.classify());
+        assert!(!m.classify(), "an unchanged classification is no change");
+        assert_eq!(m.font_role_for_grid(3), FontRole::Terminal);
+        m.take_dirty_rows();
+        assert_eq!(m.changed_rows.keys().collect::<Vec<_>>(), [&3]);
+        m.apply_win_meta(meta(1000, "help"));
+        m.apply_win_meta(meta(1001, "acwrite"));
         flush(&mut m);
-        assert!(!layout(&m, 1, 0).is_elastic);
-        assert!(layout(&m, 1, 1).is_elastic);
-        m.apply_win_meta(meta(11, ""));
+        assert_eq!(m.font_role_for_grid(2), FontRole::Ui);
+        assert_eq!(m.font_role_for_grid(3), FontRole::Editor);
+        // A message grid always uses the UI font.
+        apply(
+            &mut m,
+            E::MsgSetPos {
+                grid: 3,
+                row: 2,
+                scrolled: false,
+                sep_char: String::new(),
+                zindex: 200,
+                compindex: 0,
+            },
+        );
         flush(&mut m);
-        assert!(!layout(&m, 1, 1).is_elastic);
-        m.apply_win_meta(meta(11, "terminal"));
-        m.set_strict_mono(1, Some(false));
+        assert_eq!(m.font_role_for_grid(3), FontRole::Ui);
+        m.apply_win_closed(1000);
+        assert_eq!(m.grids[&2].winid, None);
+        assert_eq!(m.grids[&2].position, GridPlacement::Hidden);
+        assert!(m.classify());
+        assert_eq!(m.font_role_for_grid(2), FontRole::Editor);
+        apply(&mut m, E::GridDestroy { grid: 3 });
         flush(&mut m);
-        assert!(!layout(&m, 1, 1).is_elastic);
-        m.apply_win_closed(10);
-        flush(&mut m);
-        assert_eq!(m.font_role_for_grid(1), FontRole::Terminal);
-        assert!(!layout(&m, 1, 1).is_elastic);
+        assert!(!m.grids.contains_key(&3));
     }
 
     #[test]
@@ -1189,53 +911,78 @@ mod tests {
             },
         );
         flush(&mut m);
-        let g = &m.grids[&1];
-        assert_eq!(
-            g.row(0).iter().map(|c| c.text.as_str()).collect::<String>(),
-            "A   B"
-        );
-        assert_eq!(
-            g.row(1).iter().map(|c| c.text.as_str()).collect::<String>(),
-            "  AB "
-        );
-        assert_eq!(g.row(1)[3].hl_id, 4);
+        assert_eq!(text(&m, 1, 0), "A   B");
+        assert_eq!(text(&m, 1, 1), "  AB ");
+        assert_eq!(m.grids[&1].row(1)[3].hl_id, 4);
         apply(&mut m, E::GridClear { grid: 1 });
         flush(&mut m);
         assert!(m.grids[&1].cells.iter().all(|c| *c == GridCell::default()));
     }
 
     #[test]
-    fn cursor_selection_and_color_invalidate_affected_rows() {
+    fn zero_repeat_cell_ends_the_line_without_rejecting_it() {
+        // Neovim 0.13 ends some grid_line calls with `[" ", 0, 0]`.
         let mut m = GridManager::default();
-        m.apply_win_meta(meta(10, ""));
+        apply(
+            &mut m,
+            E::GridResize {
+                grid: 1,
+                width: 4,
+                height: 1,
+            },
+        );
+        apply(
+            &mut m,
+            E::GridLine {
+                grid: 1,
+                row: 0,
+                col_start: 0,
+                wrap: false,
+                cells: vec![
+                    GridLineCell {
+                        text: "S".into(),
+                        hl_id: Some(2),
+                        repeat: 2,
+                    },
+                    GridLineCell {
+                        text: " ".into(),
+                        hl_id: Some(0),
+                        repeat: 0,
+                    },
+                ],
+            },
+        );
+        flush(&mut m);
+        assert_eq!(text(&m, 1, 0), "SS  ");
+    }
+
+    #[test]
+    fn highlight_changes_mark_only_rows_that_use_them() {
+        let mut m = GridManager::default();
         split(&mut m, 2, 10, 0);
+        apply(&mut m, line(2, 1, 0, &["z"]));
+        apply(
+            &mut m,
+            E::GridCursorGoto {
+                grid: 2,
+                row: 2,
+                col: 0,
+            },
+        );
+        flush(&mut m);
+        // Moving the cursor needs no row redraw: the cursor is drawn on top.
         apply(
             &mut m,
             E::GridCursorGoto {
                 grid: 2,
                 row: 0,
-                col: 5,
+                col: 1,
             },
         );
         flush(&mut m);
-        assert!(!layout(&m, 2, 0).is_elastic);
-        apply(
-            &mut m,
-            E::GridCursorGoto {
-                grid: 2,
-                row: 1,
-                col: 0,
-            },
-        );
-        flush(&mut m);
-        assert!(layout(&m, 2, 0).is_elastic);
-        m.grids.get_mut(&2).unwrap().set_selection(0, Some(5..6));
-        flush(&mut m);
-        assert!(!layout(&m, 2, 0).is_elastic);
-        m.grids.get_mut(&2).unwrap().set_selection(0, None);
-        apply(&mut m, line(2, 0, 5, &[" "]));
-        flush(&mut m);
-        assert!(layout(&m, 2, 0).is_elastic);
+        assert!(m.changed_rows.is_empty());
+        assert_eq!(m.cursor.map(|c| (c.row, c.col)), Some((0, 1)));
+        // Row 1 starts with hl 5 too; row 2 does not use it.
         apply(
             &mut m,
             E::HlAttrDefine {
@@ -1247,40 +994,56 @@ mod tests {
             },
         );
         flush(&mut m);
-        assert!(!layout(&m, 2, 0).is_elastic);
-        assert_eq!(m.changed_rows[&2], [0]);
+        assert_eq!(m.changed_rows[&2], [0, 1]);
+        apply(
+            &mut m,
+            E::DefaultColorsSet {
+                fg: 1,
+                bg: 2,
+                sp: 3,
+            },
+        );
+        flush(&mut m);
+        assert_eq!(m.changed_rows[&2], [0, 1, 2]);
     }
 
     #[test]
-    fn lua_generation_and_filetype_precedence() {
+    fn lua_notifications_need_the_current_generation() {
         let mut m = GridManager::default();
         split(&mut m, 2, 10, 0);
+        flush(&mut m);
         let payload = Value::Map(vec![
             ("generation".into(), 2.into()),
             ("winid".into(), 10.into()),
-            ("bufnr".into(), 5.into()),
-            ("filetype".into(), "csv".into()),
-            ("buftype".into(), "".into()),
+            ("buftype".into(), "terminal".into()),
         ]);
         assert!(!m.apply_lua_notification(1, "vima_win_meta", &payload));
         assert!(m.windows.is_empty());
         assert!(m.apply_lua_notification(2, "vima_win_meta", &payload));
-        flush(&mut m);
-        assert!(!layout(&m, 2, 0).is_elastic);
-        let toggle = |scope: &str| {
-            Value::Map(vec![
-                ("generation".into(), 2.into()),
-                ("winid".into(), 10.into()),
-                ("filetype".into(), "csv".into()),
-                ("scope".into(), scope.into()),
-            ])
-        };
-        assert!(m.apply_lua_notification(2, "vima_strict_mono", &toggle("filetype")));
-        flush(&mut m);
-        assert!(layout(&m, 2, 0).is_elastic);
-        assert!(m.apply_lua_notification(2, "vima_strict_mono", &toggle("grid")));
-        flush(&mut m);
-        assert!(!layout(&m, 2, 0).is_elastic);
+        assert!(m.classify());
+        assert_eq!(m.font_role_for_grid(2), FontRole::Terminal);
+        let snapshot = Value::Map(vec![
+            ("generation".into(), 2.into()),
+            (
+                "windows".into(),
+                Value::Array(vec![Value::Map(vec![
+                    ("winid".into(), 10.into()),
+                    ("buftype".into(), "".into()),
+                ])]),
+            ),
+        ]);
+        assert!(m.apply_lua_notification(2, "vima_grid_snapshot", &snapshot));
+        assert!(m.classify());
+        assert_eq!(m.font_role_for_grid(2), FontRole::Editor);
+        let closed = Value::Map(vec![
+            ("generation".into(), 2.into()),
+            ("winid".into(), 10.into()),
+        ]);
+        assert!(m.apply_lua_notification(2, "vima_win_closed", &closed));
+        assert!(m.windows.is_empty());
+        assert!(!m.apply_lua_notification(2, "vima_unknown", &closed));
+        let broken = Value::Map(vec![("generation".into(), 2.into())]);
+        assert!(!m.apply_lua_notification(2, "vima_win_meta", &broken));
     }
 
     #[test]
@@ -1322,54 +1085,5 @@ mod tests {
             m.pending_restart,
             Some(("//./pipe/nvim.1.0".into(), chan_config))
         );
-    }
-
-    #[test]
-    fn flush_lua_changes_reclassifies_elastic_and_terminal_without_redraw() {
-        let mut m = GridManager::default();
-        let mut fonts = MockFontMetrics;
-        split(&mut m, 2, 10, 0);
-        apply(&mut m, line(2, 0, 0, &["A", "①", "B"]));
-        flush(&mut m);
-        // Before Lua classification arrives, grid 2 is Unknown -> strict mono.
-        assert!(!layout(&m, 2, 0).is_elastic);
-        assert_eq!(m.font_role_for_grid(2), FontRole::Editor);
-
-        // Classifying as Editor flips row 0 to elastic via flush_lua_changes alone.
-        let editor_snap = Value::Map(vec![
-            ("generation".into(), 1.into()),
-            (
-                "windows".into(),
-                Value::Array(vec![Value::Map(vec![
-                    ("winid".into(), 10.into()),
-                    ("bufnr".into(), 1.into()),
-                    ("buftype".into(), "".into()),
-                    ("filetype".into(), "text".into()),
-                ])]),
-            ),
-        ]);
-        assert!(m.apply_lua_notification(1, "vima_grid_snapshot", &editor_snap));
-        assert!(m.flush_lua_changes(&mut fonts, 10.0, DpiScale::DEFAULT));
-        assert!(layout(&m, 2, 0).is_elastic);
-        assert_eq!(m.changed_rows[&2], [0, 1, 2]);
-
-        // Repeating the identical snapshot produces no redundant changes.
-        assert!(!m.flush_lua_changes(&mut fonts, 10.0, DpiScale::DEFAULT));
-
-        // Reclassifying an ASCII-only grid to Terminal still triggers role change.
-        split(&mut m, 3, 20, 0);
-        apply(&mut m, line(3, 0, 0, &["hi"]));
-        m.apply_win_meta(meta(20, ""));
-        flush(&mut m);
-        let term_meta = Value::Map(vec![
-            ("generation".into(), 1.into()),
-            ("winid".into(), 20.into()),
-            ("bufnr".into(), 2.into()),
-            ("buftype".into(), "terminal".into()),
-            ("filetype".into(), "".into()),
-        ]);
-        assert!(m.apply_lua_notification(1, "vima_win_meta", &term_meta));
-        assert!(m.flush_lua_changes(&mut fonts, 10.0, DpiScale::DEFAULT));
-        assert_eq!(m.font_role_for_grid(3), FontRole::Terminal);
     }
 }

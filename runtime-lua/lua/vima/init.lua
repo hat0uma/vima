@@ -2,11 +2,13 @@
 -- Requiring this module has zero side effects and NEVER initializes WebView2.
 
 local browser = require("vima.browser")
+local cellwidths = require("vima.cellwidths")
 local grid = require("vima.grid")
 local window = require("vima.window")
 
 local M = {
   browser = browser,
+  cellwidths = cellwidths,
   grid = grid,
   window = window,
 }
@@ -106,8 +108,12 @@ function M._attach(chan_id, generation, caps)
   -- Revoke stale browser callbacks/permissions from previous generations without starting WebView2.
   browser._on_generation_change(gen, normalized_caps)
 
-  -- Register grid classification & width environment hooks and send initial snapshot + width env.
-  grid._setup_hooks(augroup, chan_id, gen)
+  -- Report whether this Neovim takes automatic cell widths before the window
+  -- snapshot: the GUI then knows all it waits for on attach.
+  cellwidths._setup(augroup, gen)
+
+  -- Window metadata for each grid's font, starting with a full snapshot.
+  grid._setup_hooks(augroup, gen)
 
   -- FR-4: Forward ModeChanged transitions so the GUI can auto-disable IME accurately.
   vim.api.nvim_create_autocmd("ModeChanged", {
@@ -145,28 +151,6 @@ function M._detach()
     pcall(vim.api.nvim_create_augroup, "VimaGui", { clear = true })
     state.augroup = nil
   end
-end
-
---- Set or toggle strict monospace rendering (FR-1).
----@param opts table|nil
----@return boolean, string|nil
-function M.set_strict_mono(opts)
-  return grid.set_strict_mono(opts)
-end
-
---- Toggle strict monospace rendering for the given scope ("grid" or "filetype").
----@param scope string|table|nil
----@return boolean, string|nil
-function M.toggle_strict_mono(scope)
-  if type(scope) == "table" then
-    local opts = vim.deepcopy(scope)
-    opts.enabled = nil
-    return grid.set_strict_mono(opts)
-  end
-  return grid.set_strict_mono({
-    scope = scope or "grid",
-    enabled = nil,
-  })
 end
 
 --- Request the GUI host to detach a window into an external OS window (FR-3).

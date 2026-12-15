@@ -65,8 +65,8 @@ impl Damage {
     }
 }
 
-// Core layouts use the main monitor's metrics. Scale both the committed
-// boundaries and their inverse for a detached HWND on another monitor.
+// Core geometry (surfaces, popup menu) uses the main monitor's metrics.
+// Scale it and its inverse for a detached HWND on another monitor.
 #[derive(Clone, Copy)]
 pub struct View {
     pub id: WindowId,
@@ -308,13 +308,13 @@ impl Renderer {
         let cell = f.view.cell;
         let float = s.layer == SurfaceLayer::Float;
         self.clip(area, |this| {
-            for (row, layout) in grid.row_layouts.iter().enumerate() {
+            for row in 0..grid.rows {
                 let cells = grid.row(row);
                 let y = area.y + row as f32 * cell.line_height;
                 if y + cell.line_height <= 0. || y >= f.view.size.height as f32 {
                     continue;
                 }
-                let x = |col| area.x + layout.col_to_x(col) * f.view.sx;
+                let x = |col: usize| area.x + col as f32 * cell.cell_width;
                 let span = |a, b| rect(x(a), y, x(b) - x(a), cell.line_height);
                 let bg = |id| {
                     let c = snap.hl_table.resolve(id);
@@ -349,6 +349,9 @@ impl Renderer {
                         .get(col + 1)
                         .is_some_and(|next| next.is_wide_continuation);
                     let r = span(col, col + 1 + usize::from(wide));
+                    // Unclipped from the cell origin: a glyph wider than its
+                    // cells (a Nerd Font icon before a blank) overhangs the
+                    // next cell, whose background is already painted.
                     if c.text != " " {
                         this.glyph(
                             point(r.x, y + cell.baseline),
@@ -490,14 +493,11 @@ impl Renderer {
         let Some(grid) = snap.grids.get(&cursor.grid) else {
             return Ok(None);
         };
-        let Some(row) = grid.row_layouts.get(cursor.row as usize) else {
-            return Ok(None);
-        };
         let cell = f.view.cell;
         let h = cell.line_height;
         let max_w = (f.view.size.width as f32 - 2.).max(1.);
         let origin = f.view.transform(surface.rect);
-        let x = origin.x + row.col_to_x(cursor.col as usize) * f.view.sx;
+        let x = origin.x + cursor.col as f32 * cell.cell_width;
         let y = origin.y + cursor.row as f32 * h;
         let role = grid.font_role;
         let style = FontStyle::default();
@@ -505,16 +505,11 @@ impl Renderer {
         let bg = rgb(snap.default_colors.bg);
         let mut lines = vec![(0usize, vec![0f32])];
         let chars: Vec<_> = p.text.chars().collect();
-        for (i, ch) in chars.iter().enumerate() {
-            let mut buf = [0; 4];
-            let advance =
-                self.fonts
-                    .measure_cluster_advance(role, style, ch.encode_utf8(&mut buf), cell.dpi);
-            let w = if row.is_elastic {
-                advance.max(cell.cell_width)
-            } else {
-                (advance / cell.cell_width).round().clamp(1., 2.) * cell.cell_width
-            };
+        for (i, &ch) in chars.iter().enumerate() {
+            // One cell, or two for a glyph over 1.5 cells (the rule of the
+            // automatic cell widths; kana and kanji are two cells anyway).
+            let cells = glyph_cells(self.fonts.advance_in_cells(role, ch));
+            let w = f32::from(cells) * cell.cell_width;
             let edges = &mut lines.last_mut().unwrap().1;
             let left = *edges.last().unwrap();
             if left > 0. && left + w > max_w {

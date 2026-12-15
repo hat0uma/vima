@@ -110,7 +110,7 @@ local function run_test(name, fn)
 end
 
 --------------------------------------------------------------------------------
--- Test 1: Lazy plugin loading, attach snapshot/width_env, ZERO browser calls
+-- Test 1: Lazy plugin loading, attach snapshot/cell width support, ZERO browser calls
 --------------------------------------------------------------------------------
 run_test("1. plugin/vima.lua lazy load & vima._attach (NFR-4 / T10)", function()
   reset_rpc_log()
@@ -128,7 +128,6 @@ run_test("1. plugin/vima.lua lazy load & vima._attach (NFR-4 / T10)", function()
 
   -- Verify user commands exist
   local cmds = vim.api.nvim_get_commands({})
-  assert_true(cmds.VimaStrictMono ~= nil, "VimaStrictMono command registered")
   assert_true(cmds.VimaDetachWindow ~= nil, "VimaDetachWindow command registered")
   assert_true(cmds.VimaReattachWindow ~= nil, "VimaReattachWindow command registered")
   assert_true(cmds.VimaBrowserOpen ~= nil, "VimaBrowserOpen command registered")
@@ -156,17 +155,22 @@ run_test("1. plugin/vima.lua lazy load & vima._attach (NFR-4 / T10)", function()
   assert_eq(vima.generation(), 1, "generation updated")
   assert_eq(vima.capabilities().browser_allowed, true, "capabilities stored")
 
-  -- Must send snapshot and width_env, and ZERO browser commands
+  -- Must report cell width support, then send the snapshot, and ZERO browser commands
   local snaps = find_notifies("vima_grid_snapshot")
-  local widths = find_notifies("vima_width_env")
+  local widths = find_notifies("vima_cellwidths")
   local browser_cmds = find_requests("vima_browser_cmd")
   assert_eq(#snaps, 1, "exactly one vima_grid_snapshot on attach")
   assert_eq(snaps[1].chan, 42, "snapshot sent on chan 42")
   assert_eq(snaps[1].args[1].generation, 1, "snapshot has generation 1")
   assert_true(#snaps[1].args[1].windows >= 1, "snapshot includes current window")
-  assert_eq(#widths, 1, "exactly one vima_width_env on attach")
-  assert_eq(widths[1].args[1].ambiwidth, "single", "ambiwidth reported as single")
-  assert_eq(widths[1].args[1].cellwidths_count, 0, "cellwidths_count reported as 0")
+  assert_eq(#widths, 1, "exactly one vima_cellwidths on attach")
+  assert_eq(widths[1].args[1].generation, 1, "support report has generation 1")
+  assert_eq(
+    widths[1].args[1].supported,
+    vim.fn.has("term_ignore_cellwidths") == 1,
+    "support follows has('term_ignore_cellwidths')"
+  )
+  assert_eq(recorded_notifies[1].method, "vima_cellwidths", "support reported before the snapshot")
   assert_eq(#browser_cmds, 0, "ZERO browser commands emitted on attach (T10)")
 end)
 
@@ -200,29 +204,42 @@ run_test("2. vima._attach reconnect/restart idempotency & ModeChanged (FR-4 / FR
 end)
 
 --------------------------------------------------------------------------------
--- Test 3: FR-1 Grid classification, WinClosed, setcellwidths() & strict mono
+-- Test 3: FR-1 window metadata for each grid's font, WinClosed
 --------------------------------------------------------------------------------
-run_test("3. Grid classification, WinClosed, setcellwidths & VimaStrictMono (FR-1 / T2)", function()
+run_test("3. Window buftype reports & WinClosed (FR-1 / T2)", function()
   local vima = require("vima")
   vima._attach(88, 4, { browser_allowed = true })
   reset_rpc_log()
 
-  -- Open a split and set filetype
+  local function metas_for(winid)
+    local out = {}
+    for _, m in ipairs(find_notifies("vima_win_meta")) do
+      if m.args[1].winid == winid then
+        out[#out + 1] = m.args[1]
+      end
+    end
+    return out
+  end
+
+  -- A scratch buffer shown in a new split reports its buftype
   vim.cmd("vsplit")
   local split_win = vim.api.nvim_get_current_win()
   local split_buf = vim.api.nvim_create_buf(true, true)
   vim.api.nvim_win_set_buf(split_win, split_buf)
-  vim.bo[split_buf].filetype = "markdown"
+  local metas = metas_for(split_win)
+  assert_true(#metas >= 1, "BufWinEnter emitted vima_win_meta")
+  assert_eq(metas[#metas].buftype, "nofile", "scratch buffer reported as nofile")
+  assert_eq(metas[#metas].generation, 4, "meta tagged with generation 4")
+  local keys = vim.tbl_keys(metas[#metas])
+  table.sort(keys)
+  assert_eq(table.concat(keys, ","), "buftype,generation,winid", "only what the GUI uses")
 
-  local metas = find_notifies("vima_win_meta")
-  local found_md = false
-  for _, m in ipairs(metas) do
-    local p = m.args[1]
-    if p.winid == split_win and p.filetype == "markdown" and p.is_float == false and p.is_external == false then
-      found_md = true
-    end
-  end
-  assert_true(found_md, "FileType autocmd emitted vima_win_meta with filetype=markdown")
+  -- A plugin setting 'buftype' after showing the buffer is reported too
+  reset_rpc_log()
+  vim.api.nvim_set_option_value("buftype", "nowrite", { buf = split_buf })
+  metas = metas_for(split_win)
+  assert_true(#metas >= 1, "OptionSet buftype emitted vima_win_meta")
+  assert_eq(metas[#metas].buftype, "nowrite", "new buftype reported")
 
   -- Open a real in-process terminal channel via nvim_open_term and fire TermOpen
   reset_rpc_log()
@@ -230,16 +247,10 @@ run_test("3. Grid classification, WinClosed, setcellwidths & VimaStrictMono (FR-
   vim.api.nvim_win_set_buf(split_win, term_buf)
   vim.api.nvim_open_term(term_buf, {})
   vim.api.nvim_exec_autocmds("TermOpen", { buffer = term_buf, modeline = false })
-  local term_metas = find_notifies("vima_win_meta")
-  local found_term = false
-  for _, m in ipairs(term_metas) do
-    if m.args[1].winid == split_win and m.args[1].buftype == "terminal" then
-      found_term = true
-    end
-  end
-  assert_true(found_term, "TermOpen emitted vima_win_meta with buftype=terminal")
+  metas = metas_for(split_win)
+  assert_true(#metas >= 1 and metas[#metas].buftype == "terminal", "TermOpen emitted buftype=terminal")
 
-  -- Float window classification
+  -- Float windows are reported like any other window
   local float_buf = vim.api.nvim_create_buf(false, true)
   local float_win = vim.api.nvim_open_win(float_buf, false, {
     relative = "editor",
@@ -249,7 +260,8 @@ run_test("3. Grid classification, WinClosed, setcellwidths & VimaStrictMono (FR-
     height = 5,
   })
   local fmeta = vima.grid.window_meta(float_win)
-  assert_true(fmeta ~= nil and fmeta.is_float == true and fmeta.is_external == false, "float classified properly")
+  assert_true(fmeta ~= nil and fmeta.winid == float_win and fmeta.buftype == "nofile", "float meta")
+  assert_eq(vima.grid.window_meta(-1), nil, "invalid window has no meta")
 
   -- Closing windows emits vima_win_closed with exact winid
   reset_rpc_log()
@@ -259,46 +271,6 @@ run_test("3. Grid classification, WinClosed, setcellwidths & VimaStrictMono (FR-
   assert_eq(#closed_events, 2, "WinClosed emitted for both closed windows")
   assert_eq(closed_events[1].args[1].winid, float_win, "first WinClosed matches float_win")
   assert_eq(closed_events[2].args[1].winid, split_win, "second WinClosed matches split_win")
-
-  -- setcellwidths() detection WITHOUT mutating user settings
-  reset_rpc_log()
-  vim.fn.setcellwidths({ { 0x2460, 0x2460, 2 } })
-  -- setcellwidths does not fire OptionSet; ColorScheme or WinEnter catches it
-  vim.api.nvim_exec_autocmds("ColorScheme", { modeline = false })
-  local cw_events = find_notifies("vima_width_env")
-  assert_eq(#cw_events, 1, "setcellwidths change detected on ColorScheme")
-  assert_eq(cw_events[1].args[1].cellwidths_count, 1, "cellwidths_count == 1")
-  assert_eq(cw_events[1].args[1].ambiwidth, "single", "ambiwidth still single")
-  assert_eq(#vim.fn.getcellwidths(), 1, "SDK MUST NOT mutate user's setcellwidths")
-
-  -- Repeated event with no change does NOT spam vima_width_env
-  reset_rpc_log()
-  vim.api.nvim_exec_autocmds("ColorScheme", { modeline = false })
-  assert_eq(#find_notifies("vima_width_env"), 0, "unchanged width env does not re-emit")
-
-  -- Restore setcellwidths and test ambiwidth OptionSet
-  vim.fn.setcellwidths({})
-  vim.o.ambiwidth = "double"
-  local aw_events = find_notifies("vima_width_env")
-  assert_true(#aw_events >= 1, "OptionSet ambiwidth emitted vima_width_env")
-  local last_aw = aw_events[#aw_events].args[1]
-  assert_eq(last_aw.ambiwidth, "double", "reported ambiwidth == double")
-  assert_eq(last_aw.cellwidths_count, 0, "reported cellwidths_count == 0")
-  assert_eq(vim.o.ambiwidth, "double", "SDK MUST NOT mutate user's ambiwidth")
-  vim.o.ambiwidth = "single"
-
-  -- Strict mono commands & API
-  reset_rpc_log()
-  vim.cmd("VimaStrictMono on")
-  vim.cmd("VimaStrictMono off")
-  vim.cmd("VimaStrictMono toggle")
-  vima.toggle_strict_mono("filetype")
-  local sm = find_notifies("vima_strict_mono")
-  assert_eq(#sm, 4, "4 strict mono notifications sent")
-  assert_eq(sm[1].args[1].enabled, true, "on -> enabled=true")
-  assert_eq(sm[2].args[1].enabled, false, "off -> enabled=false")
-  assert_eq(sm[3].args[1].enabled, nil, "toggle -> enabled=nil")
-  assert_eq(sm[4].args[1].scope, "filetype", "toggle_strict_mono('filetype') sets scope")
 end)
 
 --------------------------------------------------------------------------------
@@ -772,6 +744,168 @@ run_test("6. LC_ALL=C injected by the host is restored on _attach (NFR-4)", func
 
   vim.env.LC_ALL = saved_lc_all
   vim.env.VIMA_LC_ALL_INJECTED = saved_flag
+end)
+
+--------------------------------------------------------------------------------
+-- Test 7: FR-1 automatic cell widths
+--------------------------------------------------------------------------------
+run_test("7. Automatic cell widths: merge, conflicts, atomic apply, has() gate, VimEnter (FR-1 / T1)", function()
+  local vima = require("vima")
+  local cw = vima.cellwidths
+  local saved_lcs, saved_fcs = vim.go.listchars, vim.go.fillchars
+  vim.fn.setcellwidths({})
+
+  -- merge: user entries win (any width), reserved characters are left out,
+  -- the rest is split around them.
+  assert_eq(
+    vim.inspect(cw.merge(
+      { { 0x203B, 0x203B, 1 } },
+      { { 0x2000, 0x2010 }, { 0x2030, 0x2040 }, { 0x2460, 0x2473 } },
+      { [0x2005] = true, [0x2465] = true, [0x41] = true }
+    )),
+    vim.inspect({
+      { 0x2000, 0x2004 },
+      { 0x2006, 0x2010 },
+      { 0x2030, 0x203A },
+      { 0x203C, 0x2040 },
+      { 0x2460, 0x2464 },
+      { 0x2466, 0x2473 },
+    }),
+    "merge splits around user entries and reserved characters"
+  )
+  assert_eq(
+    vim.inspect(cw.merge({ { 0x2460, 0x2470, 2 } }, { { 0x2450, 0x2480 }, { 0x2490, 0x2490 } }, { [0x2465] = true })),
+    vim.inspect({ { 0x2450, 0x245F }, { 0x2471, 0x2480 }, { 0x2490, 0x2490 } }),
+    "a reserved character inside a user range"
+  )
+  assert_eq(#cw.merge({ { 0x80, 0x10FFFF, 1 } }, { { 0x2460, 0x2473 } }, {}), 0, "all covered")
+
+  -- reserved_chars: 'listchars' and 'fillchars', global and every window's
+  -- local value, from U+0080 only.
+  vim.go.listchars = "tab:» ,trail:·"
+  vim.cmd("tabnew")
+  vim.wo.fillchars = "eob:※"
+  vim.cmd("tabprevious")
+  local reserved = cw.reserved_chars()
+  assert_true(reserved[0xBB] and reserved[0xB7] and reserved[0x203B], "global and window-local characters")
+  assert_eq(reserved[string.byte("t")], nil, "ASCII is never reserved")
+  vim.cmd("tabonly")
+
+  -- Experiment behind the design: setcellwidths() fails as a whole and
+  -- keeps the previous table when a character would conflict (E835).
+  vim.go.listchars = saved_lcs
+  vim.go.fillchars = "vert:│"
+  vim.fn.setcellwidths({ { 0x203B, 0x203B, 1 } })
+  local ok_raw, err_raw = pcall(vim.fn.setcellwidths, { { 0x2460, 0x2460, 2 }, { 0x2502, 0x2502, 2 } })
+  assert_false(ok_raw, "conflicting setcellwidths() fails")
+  assert_true(tostring(err_raw):find("E835", 1, true) ~= nil, "with E835: " .. tostring(err_raw))
+  assert_eq(vim.inspect(vim.fn.getcellwidths()), vim.inspect({ { 0x203B, 0x203B, 1 } }), "previous table kept")
+
+  -- _set on the real setcellwidths(): the user's ※ wins, │ (in 'fillchars') stays out.
+  local ok, err, count = cw._set({ { 0x203B, 0x203B }, { 0x2460, 0x2473 }, { 0x2502, 0x2502 } })
+  assert_true(ok and err == nil and count == 1, "applied: " .. tostring(err))
+  assert_eq(
+    vim.inspect(vim.fn.getcellwidths()),
+    vim.inspect({ { 0x203B, 0x203B, 1 }, { 0x2460, 0x2473, 2 } }),
+    "user entry kept, conflict left out"
+  )
+  assert_eq(vim.fn.strdisplaywidth("①"), 2, "① is two cells")
+  -- A new measurement replaces the previous automatic entries only, also
+  -- with an entry the user appended meanwhile.
+  vim.fn.setcellwidths(vim.list_extend(vim.fn.getcellwidths(), { { 0x2103, 0x2103, 2 } }))
+  ok = cw._set({ { 0x2160, 0x216B } })
+  assert_true(ok, "re-applied")
+  assert_eq(
+    vim.inspect(vim.fn.getcellwidths()),
+    vim.inspect({ { 0x203B, 0x203B, 1 }, { 0x2103, 0x2103, 2 }, { 0x2160, 0x216B, 2 } }),
+    "old automatic entries replaced, user entries kept"
+  )
+  -- A failing call changes nothing (the conflict filter is bypassed here).
+  local orig_reserved = cw.reserved_chars
+  cw.reserved_chars = function()
+    return {}
+  end
+  local before = vim.inspect(vim.fn.getcellwidths())
+  local ok_fail, err_fail = cw._set({ { 0x2502, 0x2502 } })
+  cw.reserved_chars = orig_reserved
+  assert_false(ok_fail, "conflict reported")
+  assert_true(tostring(err_fail):find("E835", 1, true) ~= nil, "E835 passed on: " .. tostring(err_fail))
+  assert_eq(vim.inspect(vim.fn.getcellwidths()), before, "nothing half-applied")
+  ok = cw._set({ { 0x2160, 0x216B } })
+  assert_eq(
+    vim.inspect(vim.fn.getcellwidths()),
+    before,
+    "after a failure the automatic entries are still known as such"
+  )
+
+  -- apply(): current generation only, then reports back to the GUI.
+  vim.fn.setcellwidths({})
+  vima._attach(55, 30, { browser_allowed = true })
+  reset_rpc_log()
+  cw.apply(29, 1, { { 0x2460, 0x2460 } })
+  assert_eq(#vim.fn.getcellwidths(), 0, "stale generation ignored")
+  assert_eq(#find_notifies("vima_cellwidths_applied"), 0, "nothing reported for it")
+  cw.apply(30, 7, { { 0x2460, 0x2460 } })
+  local applied = find_notifies("vima_cellwidths_applied")
+  assert_eq(#applied, 1, "reported once")
+  assert_eq(applied[1].chan, 55, "on the current channel")
+  assert_eq(applied[1].args[1].seq, 7, "with the sequence number")
+  assert_true(applied[1].args[1].ok and applied[1].args[1].count == 1, "applied")
+  assert_eq(vim.inspect(vim.fn.getcellwidths()), vim.inspect({ { 0x2460, 0x2460, 2 } }), "in the table")
+
+  -- The has() gate: the support report on attach follows the feature.
+  local orig_has = vim.fn.has
+  for _, value in ipairs({ 0, 1 }) do
+    vim.fn.has = function(name)
+      if name == "term_ignore_cellwidths" then
+        return value
+      end
+      return orig_has(name)
+    end
+    reset_rpc_log()
+    vima._attach(56, 31 + value, {})
+    local report = find_notifies("vima_cellwidths")
+    assert_eq(#report, 1, "one report")
+    assert_eq(report[1].args[1].supported, value == 1, "supported = has() == 1")
+  end
+  vim.fn.has = orig_has
+  vim.fn.setcellwidths({})
+  vim.go.fillchars = saved_fcs
+
+  -- Before VimEnter, apply() waits for it, keeping only the newest widths.
+  local child = string.format(
+    [[
+      vim.opt.runtimepath:prepend(%q)
+      local seen = {}
+      vim.rpcnotify = function(_, method, payload)
+        if method:find("^vima_cellwidths") then
+          seen[#seen + 1] = method .. ":" .. tostring(payload.seq)
+        end
+      end
+      local vima = require("vima")
+      vima._attach(9, 1, {})
+      vima.cellwidths.apply(1, 1, { { 0x2460, 0x2460 } })
+      vima.cellwidths.apply(1, 2, { { 0x203B, 0x203B } })
+      local before = #vim.fn.getcellwidths()
+      vim.api.nvim_create_autocmd("VimEnter", {
+        callback = function()
+          io.stdout:write(string.format("%%d %%s %%s", before, vim.inspect(vim.fn.getcellwidths()), table.concat(seen, ",")))
+          io.stdout:flush()
+          vim.cmd("qa!")
+        end,
+      })
+    ]],
+    root
+  )
+  local result = vim
+    .system({ vim.v.progpath, "--headless", "--clean", "-u", "NONE", "--cmd", "lua " .. child:gsub("\n", " ") }, { text = true })
+    :wait(10000)
+  assert_eq(result.code, 0, "child nvim: " .. tostring(result.stderr))
+  assert_eq(
+    result.stdout,
+    "0 { { 8251, 8251, 2 } } vima_cellwidths:nil,vima_cellwidths_applied:2",
+    "deferred until VimEnter, newest widths only"
+  )
 end)
 
 -- Restore mocks

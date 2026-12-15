@@ -4,7 +4,6 @@ use gui_core::{
     protocol::{RedrawEvent, parse_redraw_params},
     rpc::{RpcClient, RpcIncoming, connect},
 };
-use gui_platform::{DpiScale, MockFontMetrics};
 use rmpv::Value;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -111,7 +110,7 @@ fn embedded_multigrid_edits_reach_committed_rows() {
                 .into(),
         )
         .unwrap();
-    let mut grids = GridManager::new(Default::default(), true);
+    let mut grids = GridManager::default();
     let mut resized = false;
     let mut styled = false;
     let mut line = false;
@@ -145,7 +144,7 @@ fn embedded_multigrid_edits_reach_committed_rows() {
                 RedrawEvent::WinPos { win, .. } if *win > 0 => positioned = true,
                 _ => {}
             }
-            if !grids.apply_event(e, &mut MockFontMetrics, 10., DpiScale::DEFAULT) {
+            if !grids.apply_event(e) {
                 continue;
             }
             if !sent && resized && styled && line && positioned {

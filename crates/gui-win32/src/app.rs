@@ -22,7 +22,7 @@ use crate::{
 };
 use gui_core::{
     browser::BrowserHostAction,
-    config::{CliArgs, Config, GpuPreference, StartupConfig},
+    config::{CliArgs, Config, GpuPreference, StartupConfig, default_cache_dir},
     input::{HitTarget, ImeDirective, SurfaceLayer, hit_test},
     session::{
         BannerAction, CoreToUiEvent as Core, InitialAttachHint, RenderSnapshot, SessionHandle,
@@ -587,7 +587,7 @@ impl SessionState {
                 }
                 if self.first_drawn
                     && !self.idle_settled
-                    && self.snapshot.lua_grid_synced
+                    && self.snapshot.lua_settled
                     && !self.windows.values().any(|w| w.dirty.any())
                 {
                     self.idle_settled = true;
@@ -724,7 +724,7 @@ impl SessionState {
         if self.first_drawn
             && !self.idle_settled
             && !pending
-            && (self.snapshot.lua_grid_synced
+            && (self.snapshot.lua_settled
                 || self
                     .first_drawn_at
                     .is_some_and(|t| t.elapsed() >= Duration::from_millis(250)))
@@ -1331,6 +1331,7 @@ impl Host {
             }
         }
         cli.cwd = Some(cwd);
+        cli.cache_dir = default_cache_dir();
         let mut config = cli.load_config()?;
         if config.startup.runtime_lua_dir.is_none() {
             config.startup.runtime_lua_dir = runtime_dir();
@@ -1348,7 +1349,10 @@ impl Host {
             received_at,
             config,
             cli,
-            move || Box::new(DirectWriteShaper::from_shared(shared, session_font)),
+            move || {
+                let fonts = DirectWriteShaper::from_shared(shared.clone(), session_font.clone());
+                Ok(Box::new(fonts) as Box<dyn FontMetrics + Send>)
+            },
             move || post(target, window::WM_APP_REDRAW),
             Some(hint),
         ));
@@ -1764,7 +1768,11 @@ fn daemon_stop(pipe: &str) -> std::result::Result<(), Box<dyn std::error::Error>
 }
 
 /// Normal mode: Neovim, the D3D11 device and the window start in parallel.
-fn run_normal(cli: CliArgs, config: Config) -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn run_normal(
+    mut cli: CliArgs,
+    config: Config,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    cli.cache_dir = default_cache_dir();
     let origin = process_start();
     // Before any worker thread: P-cores and no EcoQoS until the first frame.
     let startup_boost = StartupBoost::acquire();
@@ -1790,13 +1798,9 @@ fn run_normal(cli: CliArgs, config: Config) -> std::result::Result<(), Box<dyn s
         origin,
         config,
         cli,
-        move || match DirectWriteMetrics::new(session_fonts) {
-            Ok(metrics) => Box::new(metrics),
-            Err(e) => {
-                // The UI thread's own DirectWrite setup reports the failure.
-                log::error!("DirectWrite: {e}");
-                Box::new(MockFontMetrics)
-            }
+        move || match DirectWriteMetrics::new(session_fonts.clone()) {
+            Ok(metrics) => Ok(Box::new(metrics) as Box<dyn FontMetrics + Send>),
+            Err(e) => Err(format!("DirectWrite: {e}")),
         },
         move || post(wake.load(Ordering::Acquire), window::WM_APP_REDRAW),
         Some(hint),

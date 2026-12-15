@@ -39,19 +39,24 @@ pub struct ShapedCluster {
     pub glyphs: Vec<GlyphPlacement>,
 }
 
+/// Grid cells a glyph needs so it does not run into its neighbours: 2 when
+/// it advances more than 1.5 cells, otherwise 1.
+pub fn glyph_cells(advance_in_cells: f32) -> u8 {
+    if advance_in_cells > 1.5 { 2 } else { 1 }
+}
+
 pub trait FontMetrics {
     fn primary_cell_metrics(&mut self, role: FontRole, dpi: DpiScale) -> CellMetrics;
-    fn measure_cluster_advance(
-        &mut self,
-        role: FontRole,
-        style: FontStyle,
-        text: &str,
-        dpi: DpiScale,
-    ) -> f32;
+    /// The advance of `ch` drawn alone in its regular style with `role`'s
+    /// font and fallback chain (the shaping path used for drawing), in units
+    /// of the primary cell width. Independent of DPI.
+    fn advance_in_cells(&mut self, role: FontRole, ch: char) -> f32;
     fn set_font_spec(&mut self, role: FontRole, spec: FontSpec);
 }
 
-/// Deterministic measurements for layout tests without a system font provider.
+/// Deterministic measurements for tests without a system font provider: a
+/// 10 x 20 px cell at 96 DPI; `①` advances 1.6 cells, `※`, `│` and `あ` 2
+/// cells, every other character 1 cell.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MockFontMetrics;
 
@@ -69,21 +74,27 @@ impl FontMetrics for MockFontMetrics {
         .snap_primary_metrics()
     }
 
-    fn measure_cluster_advance(
-        &mut self,
-        _role: FontRole,
-        _style: FontStyle,
-        text: &str,
-        dpi: DpiScale,
-    ) -> f32 {
-        let advance = match text {
-            "" => 0.0,
-            "①" => 16.0,
-            "あ" => 20.0,
-            _ => 10.0,
-        };
-        advance * dpi.scale_factor()
+    fn advance_in_cells(&mut self, _role: FontRole, ch: char) -> f32 {
+        match ch {
+            '①' => 1.6,
+            '※' | '│' | 'あ' => 2.0,
+            _ => 1.0,
+        }
     }
 
     fn set_font_spec(&mut self, _role: FontRole, _spec: FontSpec) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyphs_over_one_and_a_half_cells_take_two() {
+        assert_eq!(glyph_cells(1.0), 1);
+        assert_eq!(glyph_cells(1.5), 1);
+        assert_eq!(glyph_cells(1.51), 2);
+        assert_eq!(glyph_cells(2.0), 2);
+        assert_eq!(glyph_cells(0.0), 1);
+    }
 }

@@ -1,4 +1,6 @@
 pub mod browser;
+pub mod cache_file;
+pub mod cellwidths;
 pub mod config;
 pub mod detach;
 pub mod grid;

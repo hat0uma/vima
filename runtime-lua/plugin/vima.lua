@@ -7,42 +7,6 @@ if vim.g.loaded_vima_gui then
 end
 vim.g.loaded_vima_gui = 1
 
-vim.api.nvim_create_user_command("VimaStrictMono", function(opts)
-  local arg = vim.trim(opts.args or "")
-  local enabled
-  if arg == "" or arg == "toggle" then
-    enabled = nil
-  elseif arg == "on" or arg == "true" or arg == "1" then
-    enabled = true
-  elseif arg == "off" or arg == "false" or arg == "0" then
-    enabled = false
-  else
-    vim.notify("VimaStrictMono: expected on, off, or toggle (got '" .. arg .. "')", vim.log.levels.ERROR)
-    return
-  end
-
-  local ok, err = require("vima").set_strict_mono({
-    scope = "grid",
-    winid = vim.api.nvim_get_current_win(),
-    enabled = enabled,
-  })
-  if not ok and err then
-    vim.notify("VimaStrictMono: " .. tostring(err), vim.log.levels.WARN)
-  end
-end, {
-  nargs = "?",
-  desc = "Toggle or set strict monospace rendering for the current grid",
-  complete = function(arg_lead)
-    local items = { "on", "off", "toggle" }
-    if not arg_lead or arg_lead == "" then
-      return items
-    end
-    return vim.tbl_filter(function(item)
-      return vim.startswith(item, arg_lead)
-    end, items)
-  end,
-})
-
 vim.api.nvim_create_user_command("VimaDetachWindow", function(opts)
   local arg = vim.trim(opts.args or "")
   local winid = arg ~= "" and tonumber(arg) or vim.api.nvim_get_current_win()

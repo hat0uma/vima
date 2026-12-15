@@ -470,17 +470,11 @@ fn grid_hit(snapshot: &RenderSnapshot, surface: &GridSurface, x: f32, y: f32) ->
         return None;
     }
     let grid = snapshot.grids.get(&surface.grid_id)?;
-    let line_h = snapshot.cell_metrics.line_height.max(1.0);
-    let cell_w = snapshot.cell_metrics.cell_width.max(1.0);
-    let local_x = x - surface.rect.x;
-    let row = (((y - surface.rect.y) / line_h) as usize).min(grid.rows.checked_sub(1)?);
-    // Use the committed boundaries the renderer drew. Clipped trailing blanks
-    // and the area past a short elastic row still belong to the grid.
-    let col = grid
-        .row_layouts
-        .get(row)
-        .and_then(|layout| layout.x_to_col(local_x, grid.row(row)))
-        .unwrap_or_else(|| ((local_x / cell_w) as usize).min(grid.cols.saturating_sub(1)));
+    let (row, col) = grid.cell_at(
+        x - surface.rect.x,
+        y - surface.rect.y,
+        snapshot.cell_metrics,
+    )?;
     Some(HitTarget::Grid {
         grid_id: surface.grid_id,
         row,
@@ -541,7 +535,7 @@ pub fn hit_test(snapshot: &RenderSnapshot, window: WindowId, x: f32, y: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grid::{GridCell, RowLayout};
+    use crate::grid::GridCell;
     use crate::session::GridSnapshot;
     use gui_platform::{CellMetrics, FontRole};
     use std::sync::Arc;
@@ -799,20 +793,14 @@ mod tests {
             .collect()
     }
 
-    fn grid(id: u64, row: &[&str], rows: usize, layout: Option<Vec<f32>>) -> Arc<GridSnapshot> {
+    fn grid(id: u64, row: &[&str], rows: usize) -> Arc<GridSnapshot> {
         let row_cells = cells(row);
         let cols = row_cells.len();
-        let layout = RowLayout {
-            col_x: layout.unwrap_or_else(|| (0..=cols).map(|c| c as f32 * 10.0).collect()),
-            is_elastic: true,
-            cell_w: 10.0,
-        };
         Arc::new(GridSnapshot {
             id,
             cols,
             rows,
             cells: (0..rows).flat_map(|_| row_cells.clone()).collect(),
-            row_layouts: vec![layout; rows],
             winid: Some(1000 + id as i64),
             font_role: FontRole::Editor,
             version: 1,
@@ -850,20 +838,12 @@ mod tests {
             },
             ..RenderSnapshot::default()
         };
-        // FR-1 example row: A①あB with ① 16 px wide.
-        s.grids.insert(
-            1,
-            grid(
-                1,
-                &["A", "①", "あ", "", "B"],
-                4,
-                Some(vec![0.0, 10.0, 26.0, 36.0, 46.0, 56.0]),
-            ),
-        );
-        s.grids.insert(2, grid(2, &["x"; 5], 4, None));
-        s.grids.insert(3, grid(3, &["f"; 3], 2, None));
-        s.grids.insert(4, grid(4, &["g"; 3], 2, None));
-        s.grids.insert(5, grid(5, &["m"; 5], 1, None));
+        // Neovim sends a double-width character as its head and an empty cell.
+        s.grids.insert(1, grid(1, &["A", "①", "あ", "", "B"], 4));
+        s.grids.insert(2, grid(2, &["x"; 5], 4));
+        s.grids.insert(3, grid(3, &["f"; 3], 2));
+        s.grids.insert(4, grid(4, &["g"; 3], 2));
+        s.grids.insert(5, grid(5, &["m"; 5], 1));
         s.surfaces = vec![
             surface(1, SurfaceLayer::Root, rect(0., 0., 50., 80.), 0),
             surface(2, SurfaceLayer::Split, rect(0., 0., 50., 40.), 0),
@@ -875,36 +855,27 @@ mod tests {
     }
 
     #[test]
-    fn reverse_z_order_and_committed_elastic_columns() {
+    fn reverse_z_order_and_monospace_columns() {
         let mut s = scene();
         let main = WindowId::MAIN;
-        // Below the split, the root grid uses its elastic boundaries.
+        // Below the split, columns of the root grid are 10 px apart.
         let hit = |s: &RenderSnapshot, x, y| hit_test(s, main, x, y);
-        assert_eq!(
-            hit(&s, 30.0, 45.0),
+        let root = |col| {
             Some(HitTarget::Grid {
                 grid_id: 1,
                 row: 2,
-                col: 2
+                col,
             })
-        );
+        };
+        assert_eq!(hit(&s, 19.9, 45.0), root(1));
+        assert_eq!(hit(&s, 20.0, 45.0), root(2));
         assert_eq!(
-            hit(&s, 45.9, 45.0),
-            Some(HitTarget::Grid {
-                grid_id: 1,
-                row: 2,
-                col: 2
-            }),
+            hit(&s, 39.9, 45.0),
+            root(2),
             "right half of a wide char maps to its head"
         );
-        assert_eq!(
-            hit(&s, 46.0, 45.0),
-            Some(HitTarget::Grid {
-                grid_id: 1,
-                row: 2,
-                col: 4
-            })
-        );
+        assert_eq!(hit(&s, 40.0, 45.0), root(4));
+        assert_eq!(hit(&s, 49.9, 59.9), root(4));
         // Higher zindex float wins where floats overlap.
         assert_eq!(
             hit(&s, 25.0, 10.0),

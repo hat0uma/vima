@@ -11,7 +11,7 @@ use serde::Deserialize;
 #[serde(default)]
 pub struct Config {
     pub font: FontConfig,
-    pub elastic: ElasticConfig,
+    pub cellwidths: CellWidthsConfig,
     pub connection: ConnectionTarget,
     pub browser: BrowserConfig,
     pub startup: StartupConfig,
@@ -57,6 +57,26 @@ pub fn default_config_path() -> Option<PathBuf> {
         .or_else(|| env_path("HOME").map(|path| path.join(".config")))?;
 
     Some(base.join("vima").join("config.toml"))
+}
+
+/// Where vima keeps what it may reuse across launches (measurements that
+/// only depend on the fonts): `%LOCALAPPDATA%\vima` on Windows.
+pub fn default_cache_dir() -> Option<PathBuf> {
+    fn env_path(key: &str) -> Option<PathBuf> {
+        env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    }
+
+    #[cfg(windows)]
+    let base = env_path("LOCALAPPDATA")?;
+
+    #[cfg(not(windows))]
+    let base =
+        env_path("XDG_CACHE_HOME").or_else(|| env_path("HOME").map(|path| path.join(".cache")))?;
+
+    Some(base.join("vima"))
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -201,21 +221,71 @@ pub fn parse_guifont(value: &str) -> Option<GuiFont> {
     })
 }
 
+/// `[cellwidths]`: the characters vima asks Neovim to give two cells
+/// (`setcellwidths()`) because the editor font draws them wide.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[serde(default)]
-pub struct ElasticConfig {
-    pub enabled: bool,
-    pub strict_mono_filetypes: Vec<String>,
-    pub whitespace_absorption: bool,
+pub struct CellWidthsConfig {
+    /// Measure the editor font and apply the result. Only a Neovim that keeps
+    /// `:terminal` buffers out of `setcellwidths()` (`has('term_ignore_cellwidths')`)
+    /// gets any widths.
+    pub auto: bool,
+    /// Characters measured in addition to the East Asian Ambiguous ones.
+    pub include: Vec<CodeRange>,
+    /// Characters never widened, whatever the font draws.
+    pub exclude: Vec<CodeRange>,
 }
 
-impl Default for ElasticConfig {
+impl Default for CellWidthsConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            strict_mono_filetypes: ["csv", "tsv", "markdown", "table"].map(String::from).into(),
-            whitespace_absorption: false,
+            auto: true,
+            include: Vec::new(),
+            exclude: Vec::new(),
         }
+    }
+}
+
+/// An inclusive range of code points that `setcellwidths()` accepts (U+0080
+/// and above). Written as one character (`"※"`), a code point (`"U+203B"`)
+/// or a range of either (`"①..⑳"`, `"U+2460..U+2473"`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct CodeRange {
+    pub first: u32,
+    pub last: u32,
+}
+
+impl TryFrom<String> for CodeRange {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, String> {
+        fn code_point(text: &str) -> Option<u32> {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => Some(ch.into()),
+                _ => {
+                    let hex = text
+                        .strip_prefix("U+")
+                        .or_else(|| text.strip_prefix("u+"))?;
+                    let cp = u32::from_str_radix(hex, 16).ok()?;
+                    char::from_u32(cp).map(u32::from)
+                }
+            }
+        }
+        let (first, last) = value.split_once("..").unwrap_or((&value, &value));
+        let invalid = || {
+            format!("invalid character or range {value:?}: expected \"※\", \"U+203B\" or \"①..⑳\"")
+        };
+        let first = code_point(first).ok_or_else(invalid)?;
+        let last = code_point(last).ok_or_else(invalid)?;
+        if first < 0x80 {
+            return Err(format!("{value:?}: only U+0080 and above can be widened"));
+        }
+        if first > last {
+            return Err(format!("{value:?}: the range is reversed"));
+        }
+        Ok(Self { first, last })
     }
 }
 
@@ -347,7 +417,6 @@ pub struct CliArgs {
     pub config_path: Option<PathBuf>,
     pub nvim_bin: Option<OsString>,
     pub connection: Option<ConnectionTarget>,
-    pub no_elastic: bool,
     pub log_startup_timings: bool,
     pub delay_gpu_init_ms: Option<u64>,
     pub bench_auto_exit_ms: Option<u64>,
@@ -370,6 +439,9 @@ pub struct CliArgs {
     /// Not a flag: the working directory of a client the Resident Host
     /// launches for. Local Neovim starts there.
     pub cwd: Option<PathBuf>,
+    /// Not a flag: where measurements are cached across launches (the GUI
+    /// uses [`default_cache_dir`]). `None` keeps them in memory only.
+    pub cache_dir: Option<PathBuf>,
     /// Every argument given to [`CliArgs::parse`], forwarded verbatim by
     /// `--use-daemon`.
     pub raw_args: Vec<OsString>,
@@ -420,7 +492,6 @@ impl CliArgs {
                     let address = utf8_value(required_value(&mut args, "--server")?, "--server")?;
                     cli.set_connection(ConnectionTarget::Address(address))?;
                 }
-                Some("--no-elastic") => cli.no_elastic = true,
                 Some("--log-startup-timings") => cli.log_startup_timings = true,
                 Some(option @ ("--delay-gpu-init-ms" | "--bench-auto-exit-ms")) => {
                     let value = required_value(&mut args, option)?;
@@ -477,9 +548,6 @@ impl CliArgs {
         let mut config = Config::load(self.config_path.as_deref())?;
         if let Some(target) = &self.connection {
             config.connection = target.clone();
-        }
-        if self.no_elastic {
-            config.elastic.enabled = false;
         }
         config.startup.log_startup_timings |= self.log_startup_timings;
         if let Some(delay) = self.delay_gpu_init_ms {
@@ -592,12 +660,9 @@ mod tests {
         assert_eq!(config.font.terminal.size_pt, 12.0);
         assert_eq!(config.font.terminal.fallbacks, ["Consolas", "MS Gothic"]);
         assert!(config.font.ui.is_none());
-        assert!(config.elastic.enabled);
-        assert!(!config.elastic.whitespace_absorption);
-        assert_eq!(
-            config.elastic.strict_mono_filetypes,
-            ["csv", "tsv", "markdown", "table"]
-        );
+        assert!(config.cellwidths.auto);
+        assert!(config.cellwidths.include.is_empty());
+        assert!(config.cellwidths.exclude.is_empty());
         assert!(config.browser.allow_local);
         assert!(config.browser.allowed_remote_targets.is_empty());
         assert!(config.browser.allowed_script_origins.is_empty());
@@ -622,9 +687,9 @@ mod tests {
             family = "Segoe UI"
             size_pt = 10
 
-            [elastic]
-            enabled = false
-            whitespace_absorption = true
+            [cellwidths]
+            auto = false
+            exclude = ["※", "U+2460..U+2473"]
 
             [connection.ssh]
             host = "user@editor"
@@ -651,8 +716,21 @@ mod tests {
         );
         assert!(config.font.terminal.fallbacks.is_empty());
         assert_eq!(config.font.ui.unwrap().family, "Segoe UI");
-        assert!(!config.elastic.enabled);
-        assert!(config.elastic.whitespace_absorption);
+        assert!(!config.cellwidths.auto);
+        assert!(config.cellwidths.include.is_empty());
+        assert_eq!(
+            config.cellwidths.exclude,
+            [
+                CodeRange {
+                    first: 0x203B,
+                    last: 0x203B
+                },
+                CodeRange {
+                    first: 0x2460,
+                    last: 0x2473
+                }
+            ]
+        );
         assert_eq!(config.browser.allowed_remote_targets, ["user@editor"]);
         assert_eq!(
             config.browser.allowed_script_origins,
@@ -670,6 +748,36 @@ mod tests {
         assert_eq!((config.startup.cols, config.startup.rows), (80, 35));
         assert_eq!(config.startup.delay_gpu_init_ms, 250);
         assert_eq!(config.startup.runtime_lua_dir, Some("runtime-lua".into()));
+    }
+
+    #[test]
+    fn cell_width_entries_are_characters_code_points_or_ranges() {
+        let parse = |s: &str| CodeRange::try_from(s.to_owned());
+        let range = |first, last| Ok(CodeRange { first, last });
+        assert_eq!(parse("※"), range(0x203B, 0x203B));
+        assert_eq!(parse("U+203B"), range(0x203B, 0x203B));
+        assert_eq!(parse("u+1f600"), range(0x1F600, 0x1F600));
+        assert_eq!(parse("①..⑳"), range(0x2460, 0x2473));
+        assert_eq!(parse("U+2460..⑳"), range(0x2460, 0x2473));
+        assert_eq!(parse("U+80"), range(0x80, 0x80));
+        for bad in [
+            "",
+            "ab",
+            "A",
+            "U+7F",
+            "U+",
+            "U+D800",
+            "U+110000",
+            "⑳..①",
+            "①..",
+            "..①",
+            "①...⑳",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let err = Config::from_toml("[cellwidths]\ninclude = [\"A\"]").unwrap_err();
+        assert!(err.to_string().contains("U+0080"), "{err}");
+        assert!(Config::from_toml("[cellwidths]\ninclude = [0x2460]").is_err());
     }
 
     #[test]
@@ -737,21 +845,14 @@ mod tests {
             "+10",
             "README.md",
             "--",
-            "--no-elastic",
+            "--daemon",
         ])
         .unwrap();
         assert_eq!(
             args.nvim_args,
-            [
-                "--clean",
-                "-u",
-                "test.lua",
-                "+10",
-                "README.md",
-                "--no-elastic"
-            ]
+            ["--clean", "-u", "test.lua", "+10", "README.md", "--daemon"]
         );
-        assert!(!args.no_elastic);
+        assert!(!args.daemon);
     }
 
     #[test]
@@ -796,7 +897,6 @@ mod tests {
             "test config.toml",
             "--nvim",
             "custom nvim",
-            "--no-elastic",
             "--log-startup-timings",
             "--delay-gpu-init-ms",
             "200",
@@ -809,7 +909,6 @@ mod tests {
         assert_eq!(args.config_path, Some("test config.toml".into()));
         assert_eq!(args.delay_gpu_init_ms, Some(200));
         assert_eq!(args.runtime_lua_dir, Some("runtime lua".into()));
-        assert!(args.no_elastic);
         assert!(args.log_startup_timings);
         let target = ConnectionTarget::Local {
             nvim_bin: "nvim".into(),
@@ -852,7 +951,6 @@ mod tests {
         fs::write(&path, "[startup]\ncols = 80\ndelay_gpu_init_ms = 100").unwrap();
         let args = CliArgs {
             config_path: Some(path.clone()),
-            no_elastic: true,
             log_startup_timings: true,
             delay_gpu_init_ms: Some(0),
             bench_auto_exit_ms: Some(1500),
@@ -868,7 +966,6 @@ mod tests {
         assert_eq!(config.startup.bench_auto_exit_ms, Some(1500));
         assert_eq!(config.startup.runtime_lua_dir, Some("runtime-lua".into()));
         assert!(config.startup.log_startup_timings);
-        assert!(!config.elastic.enabled);
         assert_eq!(Some(config.connection), args.connection);
         assert!(Config::load(Some(&path)).is_err());
     }

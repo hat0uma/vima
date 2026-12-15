@@ -1,15 +1,17 @@
 # Vima
 
-Windows 向けにネイティブ最適化された高速 Neovim GUI ホスト。無改造の標準 Neovim（`ambiwidth = "single"`）をコアに据え、DirectComposition / D3D11 / DirectWrite と WebView2 を組み合わせて、コード編集・日本語文書執筆・ターミナル操作・Web 閲覧を 1 つのセッションで統合します。
+Windows 向けにネイティブ最適化された高速 Neovim GUI ホスト。Neovim（`ambiwidth = "single"`）をコアに据え、DirectComposition / D3D11 / DirectWrite と WebView2 を組み合わせて、コード編集・日本語文書執筆・ターミナル操作・Web 閲覧を 1 つのセッションで統合します。セル幅はすべて Neovim が決め、vima は等幅グリッドを描きます。`:terminal` を `setcellwidths()` の対象外にするパッチ版 Neovim（`has('term_ignore_cellwidths')`）では、エディタフォントが広く描く文字を自動で 2 セルにします。
 
 ---
 
 ## 主な機能
 
-- **FR-1: Hybrid Elastic + ターミナルセル幅分離**
-  - エディタグリッドとターミナルグリッドでフォント・セル幅計算を分離。
-  - エディタでは `①` や `※` などの Ambiguous 文字やアイコンをシェーピング後の実測送り幅で描画して後続セルをずらし（`col_x` 境界の二分探索）、ターミナルでは 1 論理列 = `cell_w` の厳密等幅を維持して TUI レイアウト崩れを防ぎます。直後が空白の文字（行番号・サイン・折りたたみ列のアイコン等）は後続をずらさず空白へはみ出して描きます。
-  - `csv` / `tsv` / `markdown` / `table` は既定で厳密等幅です（`[elastic] strict_mono_filetypes`）。この README を vima で開いても `①` は広がりません。グリッド／filetype 単位の切替は `:VimaStrictMono` で行えます。
+- **FR-1: エディタ／ターミナルのフォント分離と自動セル幅**
+  - グリッドは常に等幅です。列 `c` の X 座標は `c * cell_w`、クリック位置の列は整数除算で求め、Neovim が 2 セルとした文字（`["あ", ""]`）の右半分は先頭列に対応させます。
+  - エディタでは East Asian Ambiguous 文字（U+0100 以上。私用領域・結合文字・書式文字を除く）をエディタフォントとフォールバックで実測し、送り幅が 1.5 セルを超える文字（例: `※`、`Ⅰ`、`℃`、`≒`）を `setcellwidths()` で 2 セルにします。ユーザー自身の `setcellwidths()` 設定が優先され、`'listchars'` / `'fillchars'` に使われている文字は対象外です。適用は `VimEnter` 後、`guifont` 変更時は再計測します。
+  - 計測結果はフォントごとに `%LOCALAPPDATA%\vima\cellwidths-cache.txt` に保存され、2 回目以降の起動では計測しません（初回も別スレッドで計測し、初回描画を待たせません）。
+  - 適用はパッチ版 Neovim（`has('term_ignore_cellwidths')`）だけです。`:terminal` は Neovim 本来の幅のままなので、Claude Code 等の TUI レイアウトは崩れません。標準 Neovim や WSL / SSH 先の Neovim では何も変更しません。
+  - セルより広いグリフ（1 セルの Nerd Font アイコン等）はセル原点から切らずに描き、隣のセルへはみ出させます。
 - **FR-2: WebView2 Composition 内蔵ブラウザ & Lua SDK**
   - `ICoreWebView2CompositionController` により DirectComposition Visual Tree へ合成し、Neovim のフロートや補完ポップアップをブラウザの上に重ねて表示できます。
   - ブラウザは `window`（独立 OS ウィンドウ）/ `pane`（Neovim ウィンドウ追従ペイン）/ `float`（オーバーレイ）間で `attach` / `detach` 可能。未使用時は WebView2 を一切初期化しません（遅延初期化）。
@@ -32,9 +34,10 @@ Windows 向けにネイティブ最適化された高速 Neovim GUI ホスト。
 | クレート / ディレクトリ | 役割 |
 | :--- | :--- |
 | `crates/gui-platform` | OS 非依存の抽象トレイト群（`FontMetrics`, `SurfaceCompositor`, `WebViewHost`, `WindowManager`, `PreeditState` 等） |
-| `crates/gui-core` | OS 非依存ロジック（msgpack-RPC、`ext_multigrid` 状態、Hybrid Elastic `col_x`、入力正規化、設定読み込み、ブラウザ論理モデル） |
+| `crates/gui-core` | OS 非依存ロジック（msgpack-RPC、`ext_multigrid` 状態、自動セル幅の計測・キャッシュ・適用、入力正規化、設定読み込み、ブラウザ論理モデル） |
 | `crates/gui-win32` | Windows 実装（`vima.exe` エントリポイント、Win32、DirectComposition、D3D11/D2D/DirectWrite、WebView2、IMM32） |
-| `runtime-lua/` | Neovim 用 Lua SDK（`require('vima')`, `require('vima.browser')`, ユーザーコマンド、ヘッドレス Lua テスト） |
+| `runtime-lua/` | Neovim 用 Lua SDK（`require('vima')`, `require('vima.browser')`, `require('vima.cellwidths')`, ユーザーコマンド、ヘッドレス Lua テスト） |
+| `tools/` | 起動ベンチマーク、East Asian Ambiguous 表の生成スクリプト（`gen_ambiguous_widths.lua`、Unicode 18.0.0） |
 
 詳細な要件・技術決定事項は [doc/REQUIREMENTS.md](file:///C:/Users/hat0uma/Documents/vima/doc/REQUIREMENTS.md) および [doc/DECISIONS.md](file:///C:/Users/hat0uma/Documents/vima/doc/DECISIONS.md) を参照してください。
 
@@ -51,8 +54,16 @@ cargo build --release --bin vima
 # Rust ワークスペース全体のユニットテスト
 cargo test --workspace
 
+# 自動セル幅の結合テストをパッチ版 Neovim で実行 (未設定時は PATH の nvim)
+$env:VIMA_TEST_NVIM = "C:\path\to\neovim\build\bin\nvim.exe"
+cargo test -p gui-core --test grid_live_integration
+
 # Neovim Lua SDK ヘッドレステスト
 nvim --headless --clean -u NONE -l runtime-lua/tests/run_tests.lua
+
+# East Asian Ambiguous 表の再生成 (Unicode を更新するとき)
+curl -o EastAsianWidth.txt https://www.unicode.org/Public/18.0.0/ucd/EastAsianWidth.txt
+nvim -l tools/gen_ambiguous_widths.lua EastAsianWidth.txt crates/gui-core/src/cellwidths/ambiguous.rs
 
 # 起動時間ベンチマーク (30 回計測)
 pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
@@ -79,9 +90,6 @@ vima.exe --ssh user@editor
 # 既存の Neovim RPC サーバーへアタッチ
 vima.exe --server 127.0.0.1:7777
 vima.exe --server \\.\pipe\vima
-
-# Hybrid Elastic を無効化して厳密等幅で起動
-vima.exe --no-elastic README.md
 
 # 起動タイミング計測ログを出力 / GPU 初期化遅延をテスト / GPU バックエンド指定
 vima.exe --log-startup-timings README.md
@@ -135,10 +143,13 @@ fallbacks = ["Consolas", "MS Gothic"]
 # family = "Segoe UI"
 # size_pt = 10.0
 
-[elastic]
-enabled = true
-strict_mono_filetypes = ["csv", "tsv", "markdown", "table"]
-whitespace_absorption = false
+# エディタフォントが広く描く文字を setcellwidths() で 2 セルにする
+# (has('term_ignore_cellwidths') のパッチ版 Neovim のみ)。
+# include / exclude は 1 文字 "※"、コードポイント "U+203B"、範囲 "①..⑳" / "U+2460..U+2473"
+[cellwidths]
+auto = true
+include = []   # East Asian Ambiguous に加えて計測する文字
+exclude = []   # フォントに関係なく 2 セルにしない文字
 
 [connection.local]
 nvim_bin = "nvim"
@@ -185,7 +196,6 @@ use_daemon = false
 
 | コマンド | 説明 |
 | :--- | :--- |
-| `:VimaStrictMono [on\|off\|toggle]` | カレントウィンドウのグリッドに対して厳密等幅表示を切り替え |
 | `:VimaDetachWindow [winid]` | カレント（または指定 `winid`）ウィンドウを別 OS ウィンドウへ分離 |
 | `:VimaReattachWindow [winid]` | 分離したウィンドウを Neovim へ再統合 |
 | `:VimaBrowserOpen <url>` | 内蔵ブラウザで指定 URL を開く |

@@ -47,8 +47,10 @@
 
 - **検証済みターゲット版**: `NVIM v0.13.0-dev-2206+gffbd283ed5`（API level 15）
   - FR-5（`:restart`、API level 14 以降の `restart` UI イベント、API level 15 以降の `nvim_chan_set`、Windows 名前付きパイプ `//./pipe/nvim.<pid>.0`）の完全動作を検証済み。
+- **端末幅分離パッチ版**: 同じ版に `:terminal` バッファを `setcellwidths()`・`ambiwidth` の対象外にするパッチを当てたフォーク（`vima` ブランチ、`NVIM v0.13.0-dev-2206+gffbd283ed-dirty`）。`has('term_ignore_cellwidths')` が 1 を返すことで検出し、自動セル幅（5.3 節）はこの版でのみ適用する。
 - **旧版との互換境界**:
   - Neovim 0.11+ のうち `:restart` や `nvim_chan_set` を持たない版では、GUI 側で `:restart` コマンドの上書きや独自の強制再起動代替を行わない（FR-5 準拠）。
+  - `has('term_ignore_cellwidths')` が 0 の Neovim（標準版、WSL・SSH 先を含む）にはセル幅を一切設定しない。代替の幅調整は行わない。
 
 ---
 
@@ -81,12 +83,22 @@
 
 - UI イベント内の `win` ハンドルは msgpack `Ext(1, encoded_int)` としてエンコードされる。
 - `msg_set_pos` はアタッチ時に一度だけ `grid=0` を送信する（描画対象外として無視する）。
-- `setcellwidths()` の変更は `option_set` UI イベントを発火しないため、Lua SDK 側で `vim.fn.getcellwidths()` を確認して前提崩れを検知する。
 - Neovim 0.13 は `grid_line` の末尾に繰り返し回数 0 のセル（`[" ", 0, 0]`）を送る。列を占有しないが行全体は有効なので、拒否せず受理する（拒否すると statusline・コマンドライン行が更新されない）。
-- **後続空白へのはみ出し（FR-1 の補足）**: 1 セル文字の `advance` が `cell_w` を超えても、直後のセルが空白 `" "` なら超過分（最大 1 セル）をその空白へはみ出して描き、後続セルを右へ送らない。行番号・サイン・折りたたみ列（`statuscolumn`）の Nerd Font アイコン（Symbols Nerd Font Mono は送り幅 1em = 半角 2 セル）は必ず空白が続くため、送ると「アイコンのある行だけ本文が 1 セルずれる」状態になり、上下の行と縦が揃わなかった。端末と同じ描き方で、直後が空白でない場合（例 `A①あB`）は従来どおり拡張する。gutter 範囲（`textoff`）を Lua から同期する案は、`signcolumn=auto` 等の幅変化にイベントがなく取りこぼすため採らない。
-- **行末の塗りつぶし帯のクリップ（FR-1 幅の決定 3 の補足）**: 拡張で右端からはみ出す末尾セルは「既定背景の未使用空白」に加え、行末まで続く同一ハイライトの空白帯（`cursorline` など）で、その帯がクリップ後も左側に残る場合もクリップできる。既定背景に限ると `cursorline` が行末まで塗るため、カーソル行だけ常に厳密等幅に戻り、見ている行で `①`・`※` が後続文字に重なっていた。帯がクリップで消える場合（末尾 1 セルだけの色付きセル等）や、帯と異なる色の空白（`colorcolumn` 等）が含まれる場合は従来どおり厳密等幅に戻す。
+- Neovim 0.13 の Windows 版は `guifont` の既定値 `Cascadia Code,Cascadia Mono,Consolas,Courier New,monospace` をアタッチ時の `option_set` で通知する。`[font.editor]` ではなくこの値（先頭以外はフォールバック）が最初の計測対象になる。
 
----
+### 5.4 FR-1 セル幅は Neovim が決める（自動 `setcellwidths()`）
+
+- **方針**: GUI はセル幅を変えず、常に `cell_w` 等幅のグリッドを描く。列 → X は `col * cell_w`、X → 列は整数除算（2 セル文字の右半分は先頭列）で、行ごとの座標表を持たない。エディタフォントが広く描く文字は Neovim 側で 2 セルにする。
+- **対象と判定**: Unicode 18.0.0 の East Asian Width = Ambiguous のうち U+0100 以上、私用領域（Co）・結合文字（Mn/Mc/Me）・書式／サロゲート／制御文字（Cf/Cs/Cc）を除く 778 文字（`tools/gen_ambiguous_widths.lua` で `crates/gui-core/src/cellwidths/ambiguous.rs` を生成）に `[cellwidths] include` を加え `exclude` を除く。描画と同じ DirectWrite のシェーピング・フォールバック経路で 1 文字ずつ送り幅を求め、`M` の送り幅（スナップ前のセル幅）に対する比が 1.5 を超える文字を 2 セルとする。比は DPI に依存しない。
+- **計測コスト**: 既定フォント構成（Cascadia Mono → Consolas → BIZ UDGothic …）で 778 文字の計測はリリースビルド約 10 ms（デバッグ約 24 ms）。結果は 63 範囲（例: `※`・`Ⅰ`・`℃`・`≒` は 2 セル、`①` は Consolas が 1 セル幅で持つため 1 セル）。計測は別スレッドで行い、結果を `%LOCALAPPDATA%\vima\cellwidths-cache.txt` に (family, fallbacks, サイズ, 対象集合のハッシュ) ごとに保存する。2 回目以降の起動とフォントを戻した場合は計測しない。
+- **適用手順**: `vima._attach` が `has('term_ignore_cellwidths')` を通知し（ウィンドウ情報より先）、1 の場合だけ GUI が計測結果を `require('vima.cellwidths').apply()` に送る。Lua 側は `getcellwidths()` から前回の自動分を除いたものをユーザー設定とみなして優先し、'listchars'・'fillchars'（グローバル値と全ウィンドウのローカル値）の文字を除外して 1 回の `setcellwidths()` で適用し、`:redraw` してから適用完了を通知する。`VimEnter` 前に届いた場合は `VimEnter` まで待ち、最新の要求だけを適用する。`guifont` が変わるたびに同じ手順を繰り返す。
+- **`setcellwidths()` の実測挙動**（0.13-dev 標準版とパッチ版で確認）:
+  - 明示的な 'fillchars'（グローバル・ウィンドウローカル）と衝突すると `E835`、'listchars'（他タブのウィンドウローカル値を含む）と衝突すると `E834`、範囲の重複は `E1113`、U+0080 未満は `E1114`。いずれの失敗でも呼び出し前の表がそのまま残る（部分適用はない）。
+  - 'fillchars' が既定（空）の場合は `vert:│` 等の既定文字が 2 セルになっても Neovim が ASCII の代替へ切り替え、エラーにならない。
+  - 適用後に 2 セルの文字を 'fillchars' へ設定すると `E1512` で拒否される。ユーザー設定と衝突しないよう `VimEnter` 後に適用する理由である。
+  - `getcellwidths()` は設定した範囲をそのまま昇順で返す。`setcellwidths()` は `option_set` を発火しない。
+- **起動時間（NFR-4）**: `tools/bench_startup.ps1 -Clean -Runs 20` で変更前後を比較し、初回 flush の中央値は標準 Neovim で 55.5 ms → 55.6 ms、パッチ版で 56.5 ms → 55.9 ms、アイドル Present はいずれも 0。適用時の再描画は Lua の初期処理の一部として扱い（`RenderSnapshot::lua_settled`）、アイドル計測に含めない。
+- **Hybrid Elastic を廃止した理由**: 以前は GUI 側で `advance > cell_w` のセルを広げて行内の後続セルを右へずらしていた（行ごとの `col_x` 表）。しかし `wrap` では折り返した行が常に行末まで埋まっているため広げる余地がなく、ほぼすべての行で等幅に戻っていた。広げた行は上下の行と列が揃わず、カーソル行・選択・行末の帯・アイコンのはみ出しなどの特例が増え続けた。幅を Neovim に決めさせれば `strdisplaywidth()`・折り返し・カーソル移動と描画が常に一致するため、GUI の幅変更はすべて削除した。
 
 ## 6. ターゲット IME ベースライン
 
@@ -100,11 +112,12 @@
 
 - **実行バイナリ名**: `vima.exe`
 - **ワークスペースクレート構成**:
-  - `gui-core`: OS 非依存ロジック（msgpack-RPC、`ext_multigrid` 状態、Hybrid Elastic `col_x`、`PreeditState`、入力正規化、ブラウザ論理モデル）
+  - `gui-core`: OS 非依存ロジック（msgpack-RPC、`ext_multigrid` 状態、自動セル幅の計測・キャッシュ・適用、`PreeditState`、入力正規化、ブラウザ論理モデル）
   - `gui-platform`: 抽象トレイト群（`FontMetrics`、`SurfaceCompositor`、`WebViewHost`、`WindowManager`、`PreeditState` 等）
   - `gui-win32`: Windows 実装（Win32、DirectComposition、D3D11/D2D/DirectWrite、WebView2、IMM32）
 - **Lua SDK モジュール名**: `require('vima')`
 - **設定解決経路**: `%APPDATA%\vima\config.toml`（TOML 設定）+ CLI フラグ + Neovim `guifont`
+- **キャッシュ**: `%LOCALAPPDATA%\vima` に `grid-cache.txt`（起動時のグリッドサイズ）と `cellwidths-cache.txt`（自動セル幅の計測結果）を置く。いずれも 1 行 1 エントリ・新しい順・最大 16 件で、一時ファイルからの置き換えで更新する。
 
 ---
 

@@ -10,21 +10,27 @@ use rmpv::Value;
 use crate::rpc::decode_nvim_ext_id;
 
 /// Notifications handled by [`crate::grid::GridManager::apply_lua_notification`].
-pub const GRID_METHODS: [&str; 5] = [
-    "vima_grid_snapshot",
-    "vima_win_meta",
-    "vima_win_closed",
-    "vima_width_env",
-    "vima_strict_mono",
-];
+pub const GRID_METHODS: [&str; 3] = ["vima_grid_snapshot", "vima_win_meta", "vima_win_closed"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LuaMessage {
-    /// FR-1 classification and width notifications, passed to the grid
+    /// Window metadata that picks each grid's font, passed to the grid
     /// manager unchanged.
     Grid {
         method: String,
         payload: Value,
+    },
+    /// Whether this Neovim takes automatic cell widths
+    /// (`has('term_ignore_cellwidths')`).
+    CellWidths {
+        generation: u64,
+        supported: bool,
+    },
+    /// `require('vima.cellwidths').apply()` finished the widths sent as `seq`.
+    CellWidthsApplied {
+        generation: u64,
+        seq: u64,
+        error: Option<String>,
     },
     ModeChanged {
         generation: u64,
@@ -54,7 +60,9 @@ impl LuaMessage {
     pub fn generation(&self) -> Option<u64> {
         match self {
             Self::Grid { payload, .. } => payload["generation"].as_u64(),
-            Self::ModeChanged { generation, .. }
+            Self::CellWidths { generation, .. }
+            | Self::CellWidthsApplied { generation, .. }
+            | Self::ModeChanged { generation, .. }
             | Self::WindowDetach { generation, .. }
             | Self::WindowReattach { generation, .. }
             | Self::BrowserCmd { generation, .. } => Some(*generation),
@@ -80,6 +88,15 @@ pub fn decode_lua_notification(method: &str, params: &[Value]) -> Option<LuaMess
         m if GRID_METHODS.contains(&m) => LuaMessage::Grid {
             method: m.to_owned(),
             payload: p.clone(),
+        },
+        "vima_cellwidths" => LuaMessage::CellWidths {
+            generation: generation?,
+            supported: p["supported"].as_bool()?,
+        },
+        "vima_cellwidths_applied" => LuaMessage::CellWidthsApplied {
+            generation: generation?,
+            seq: p["seq"].as_u64()?,
+            error: p["error"].as_str().map(str::to_owned),
         },
         "vima_mode_changed" => LuaMessage::ModeChanged {
             generation: generation?,
@@ -122,7 +139,7 @@ pub fn decode_lua_request(method: &str, params: &[Value]) -> Option<LuaMessage> 
 
 /// Lua module sources embedded for connections whose server cannot read the
 /// local runtime-lua directory (WSL, SSH, an existing server).
-pub const EMBEDDED_MODULES: [(&str, &str); 4] = [
+pub const EMBEDDED_MODULES: [(&str, &str); 5] = [
     (
         "vima",
         include_str!("../../../../runtime-lua/lua/vima/init.lua"),
@@ -130,6 +147,10 @@ pub const EMBEDDED_MODULES: [(&str, &str); 4] = [
     (
         "vima.browser",
         include_str!("../../../../runtime-lua/lua/vima/browser.lua"),
+    ),
+    (
+        "vima.cellwidths",
+        include_str!("../../../../runtime-lua/lua/vima/cellwidths.lua"),
     ),
     (
         "vima.grid",
@@ -201,6 +222,19 @@ pub fn attach_args(chan_id: u64, generation: u64, caps: Value, bootstrap: bool) 
         args.push(embedded_modules_arg());
     }
     vec![attach_script(bootstrap).into(), Value::Array(args)]
+}
+
+/// `nvim_exec_lua` params for `require('vima.cellwidths').apply()`: give the
+/// `wide` code point ranges two cells, below the user's own entries.
+pub fn cellwidths_apply_call(generation: u64, seq: u64, wide: &[(u32, u32)]) -> Vec<Value> {
+    let ranges = wide
+        .iter()
+        .map(|&(first, last)| Value::Array(vec![first.into(), last.into()]))
+        .collect();
+    vec![
+        "require('vima.cellwidths').apply(...)".into(),
+        Value::Array(vec![generation.into(), seq.into(), Value::Array(ranges)]),
+    ]
 }
 
 /// `nvim_exec_lua` params delivering one browser event.
@@ -325,6 +359,35 @@ mod tests {
             decode_lua_notification("vima_window_reattach", &table(vec![])),
             None
         );
+        assert_eq!(
+            decode_lua_notification(
+                "vima_cellwidths",
+                &table(vec![("generation", 4.into()), ("supported", true.into())])
+            ),
+            Some(LuaMessage::CellWidths {
+                generation: 4,
+                supported: true
+            })
+        );
+        assert_eq!(
+            decode_lua_notification("vima_cellwidths", &table(vec![("generation", 4.into())])),
+            None
+        );
+        assert_eq!(
+            decode_lua_notification(
+                "vima_cellwidths_applied",
+                &table(vec![
+                    ("generation", 4.into()),
+                    ("seq", 2.into()),
+                    ("error", "E835".into())
+                ])
+            ),
+            Some(LuaMessage::CellWidthsApplied {
+                generation: 4,
+                seq: 2,
+                error: Some("E835".into())
+            })
+        );
         assert_eq!(decode_lua_notification("other", &table(vec![])), None);
         assert_eq!(decode_lua_notification("vima_win_meta", &[]), None);
     }
@@ -366,7 +429,29 @@ mod tests {
     #[test]
     fn embedded_sdk_and_scripts() {
         let names: Vec<_> = EMBEDDED_MODULES.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["vima", "vima.browser", "vima.grid", "vima.window"]);
+        assert_eq!(
+            names,
+            [
+                "vima",
+                "vima.browser",
+                "vima.cellwidths",
+                "vima.grid",
+                "vima.window"
+            ]
+        );
+        let call = cellwidths_apply_call(3, 7, &[(0x2460, 0x2473), (0x203B, 0x203B)]);
+        assert!(call[0].as_str().unwrap().contains("vima.cellwidths"));
+        assert_eq!(
+            call[1],
+            Value::Array(vec![
+                3.into(),
+                7.into(),
+                Value::Array(vec![
+                    Value::Array(vec![0x2460.into(), 0x2473.into()]),
+                    Value::Array(vec![0x203B.into(), 0x203B.into()]),
+                ]),
+            ])
+        );
         assert!(EMBEDDED_MODULES[0].1.contains("function M._attach"));
         assert!(embedded_lua_bootstrap_script().contains("package.preload"));
         let args = attach_args(5, 2, attach_caps(false, true), true);

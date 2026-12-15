@@ -55,7 +55,7 @@ impl Session {
             nvim_args: nvim_args.iter().map(Into::into).collect(),
             ..CliArgs::default()
         };
-        let handle = SessionHandle::start(config, cli, Box::new(MockFontMetrics), || {});
+        let handle = SessionHandle::start(config, cli, || Ok(Box::new(MockFontMetrics)), || {});
         assert!(handle.send(UiToCoreCommand::InitialGridSize {
             cols: 100,
             rows: 30

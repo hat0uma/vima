@@ -5,6 +5,8 @@
 //! `%LOCALAPPDATA%\vima\grid-cache.txt` holds one entry per line:
 //! `width height dpi size_pt_bits cols rows family`, tab-separated, newest
 //! first. Every error is ignored: a miss only costs one resize.
+use gui_core::cache_file;
+use gui_core::config::default_cache_dir;
 use std::path::{Path, PathBuf};
 
 /// Entries kept; older ones are dropped.
@@ -23,8 +25,7 @@ pub struct Key {
 }
 
 fn path() -> Option<PathBuf> {
-    let dir = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(dir).join("vima").join("grid-cache.txt"))
+    Some(default_cache_dir()?.join("grid-cache.txt"))
 }
 
 fn parse(line: &str) -> Option<(Key, (u32, u32))> {
@@ -63,9 +64,9 @@ pub fn store(key: &Key, grid: (u32, u32)) {
 }
 
 fn lookup_in(path: &Path, key: &Key) -> Option<(u32, u32)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines()
-        .filter_map(parse)
+    cache_file::read_lines(path)
+        .iter()
+        .filter_map(|line| parse(line))
         .find_map(|(k, grid)| (k == *key).then_some(grid))
 }
 
@@ -73,30 +74,12 @@ fn store_in(path: &Path, key: &Key, grid: (u32, u32)) {
     if key.family.contains(['\t', '\r', '\n']) || grid.0 == 0 || grid.1 == 0 {
         return;
     }
-    let old = std::fs::read_to_string(path).unwrap_or_default();
-    let lines: Vec<String> = std::iter::once(format(key, grid))
-        .chain(
-            old.lines()
-                .filter(|line| parse(line).is_some_and(|(k, _)| k != *key))
-                .map(str::to_owned),
-        )
-        .take(MAX_ENTRIES)
-        .collect();
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        // Replace the file in one step so a concurrent launch never reads
-        // half of it.
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, lines.join("\n") + "\n")?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-    };
-    if let Err(e) = write() {
-        log::debug!("grid cache {}: {e}", path.display());
-    }
+    cache_file::store_line(
+        path,
+        &format(key, grid),
+        |line| parse(line).is_some_and(|(k, _)| k != *key),
+        MAX_ENTRIES,
+    );
 }
 
 #[cfg(test)]

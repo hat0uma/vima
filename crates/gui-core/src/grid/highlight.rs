@@ -86,15 +86,6 @@ impl HlTable {
             blend: a.blend,
         }
     }
-
-    pub fn is_default_bg(&self, hl_id: u64) -> bool {
-        let resolved = self.resolve(hl_id);
-        resolved.bg == Color::from_rgb_u32(self.defaults.bg) && resolved.blend == 0
-    }
-
-    pub fn has_default_bg(&self, hl_id: u64) -> bool {
-        self.is_default_bg(hl_id)
-    }
 }
 
 #[cfg(test)]
@@ -104,7 +95,7 @@ mod tests {
     #[test]
     fn reverse_applies_after_defaults() {
         let mut table = HlTable::default();
-        assert!(table.is_default_bg(99));
+        assert_eq!(table.resolve(99).bg, Color::from_rgb_u32(0));
         table.define(
             1,
             HlAttr {
@@ -118,14 +109,5 @@ mod tests {
         assert_eq!(c.fg, Color::from_rgb_u32(0xabcdef));
         assert_eq!(c.bg, Color::from_rgb_u32(0xffffff));
         assert!(c.bold);
-        assert!(!table.is_default_bg(1));
-        table.define(
-            2,
-            HlAttr {
-                bg: Some(0),
-                ..Default::default()
-            },
-        );
-        assert!(table.has_default_bg(2));
     }
 }

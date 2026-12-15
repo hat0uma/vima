@@ -29,10 +29,11 @@ use gui_platform::{
 use rmpv::Value;
 
 use crate::browser::{BrowserHostAction, BrowserManager, SequencedBrowserEvent};
+use crate::cellwidths::{self, AutoWidths, Ranges};
 use crate::config::{CliArgs, Config, parse_guifont};
 use crate::detach::{ExternalPlacement, FocusSyncState, WindowDetachManager};
 use crate::grid::{
-    DefaultColors, GridCell, GridCursor, GridManager, GridPlacement, HlTable, Popupmenu, RowLayout,
+    DefaultColors, GridCell, GridCursor, GridManager, GridPlacement, HlTable, Popupmenu, col_at_x,
 };
 use crate::input::{
     BrowserSurface, GridSurface, HitTarget, ImeCoordinator, ImeDirective, InputQueue, InputTarget,
@@ -163,17 +164,17 @@ impl StatusBanner {
     }
 }
 
-/// Immutable copy of one grid's committed cells and layout.
+/// Immutable copy of one grid's committed cells. Column `c` spans
+/// `[c * cell_width, (c + 1) * cell_width)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GridSnapshot {
     pub id: u64,
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<GridCell>,
-    pub row_layouts: Vec<RowLayout>,
     pub winid: Option<i64>,
     pub font_role: FontRole,
-    /// Changes whenever the cells or layouts change.
+    /// Changes whenever the cells or the font role change.
     pub version: u64,
 }
 
@@ -183,6 +184,14 @@ impl GridSnapshot {
             return &[];
         }
         &self.cells[row * self.cols..(row + 1) * self.cols]
+    }
+
+    /// The cell under `(x, y)` pixels from the grid's origin, clamped to the
+    /// grid; the right half of a double-width character maps to its head.
+    pub fn cell_at(&self, x: f32, y: f32, cell: CellMetrics) -> Option<(usize, usize)> {
+        let last_row = self.rows.checked_sub(1)?;
+        let row = ((y / cell.line_height.max(1.0)) as usize).min(last_row);
+        Some((row, col_at_x(self.row(row), x, cell.cell_width)))
     }
 }
 
@@ -209,10 +218,13 @@ pub struct RenderSnapshot {
     pub banner: Option<StatusBanner>,
     /// Font changes from `guifont` since the previous snapshot.
     pub font_changes: Vec<(FontRole, FontSpec)>,
-    /// Rows recomputed since the previous snapshot the UI consumed.
+    /// Rows changed since the previous snapshot the UI consumed.
     pub dirty_rows: HashMap<u64, Vec<usize>>,
     pub input_enabled: bool,
-    pub lua_grid_synced: bool,
+    /// What the runtime-lua SDK does once per connection is in this frame:
+    /// every window's font is known and the automatic cell widths are
+    /// applied (or not wanted). Until then a redraw is still startup work.
+    pub lua_settled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -403,6 +415,10 @@ enum AsyncResult {
         focus_generation: u64,
         ok: bool,
     },
+    CellWidthsMeasured {
+        key: cellwidths::Key,
+        result: Result<Ranges, String>,
+    },
 }
 
 type Done = Box<dyn FnOnce(Result<Value, String>) + Send>;
@@ -506,7 +522,10 @@ pub struct SessionHandle {
     thread: Option<JoinHandle<()>>,
 }
 
-type FontsFactory = Box<dyn FnOnce() -> Box<dyn FontMetrics + Send> + Send>;
+/// Builds font metrics for the editor fonts of the session's config: once on
+/// the session thread after Neovim is spawned, and once more on a worker for
+/// each cell-width measurement.
+pub type FontsFactory = Arc<dyn Fn() -> Result<Box<dyn FontMetrics + Send>, String> + Send + Sync>;
 
 /// The UI's best guess of the main grid size before its window and fonts
 /// exist (for example from a cache keyed by window size, DPI and font). The
@@ -521,16 +540,19 @@ pub struct InitialAttachHint {
 
 impl SessionHandle {
     /// Spawn the RPC/state thread, which launches or connects to Neovim at
-    /// once. `fonts` measures glyph advances for Hybrid Elastic layout on that
-    /// thread; `wake` is called whenever new events are queued (for example
+    /// once. `fonts` builds the font metrics (see [`FontsFactory`]); `wake`
+    /// is called whenever new events are queued (for example
     /// `PostMessageW(hwnd, WM_APP_REDRAW, ...)`).
-    pub fn start(
+    pub fn start<F>(
         config: Config,
         cli: CliArgs,
-        fonts: Box<dyn FontMetrics + Send>,
+        fonts: F,
         wake: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
-        Self::start_with_factory(process_start(), config, cli, move || fonts, wake)
+    ) -> Self
+    where
+        F: Fn() -> Result<Box<dyn FontMetrics + Send>, String> + Send + Sync + 'static,
+    {
+        Self::start_with_factory(process_start(), config, cli, fonts, wake)
     }
 
     /// Like [`SessionHandle::start`], with timings measured from `origin`.
@@ -544,7 +566,7 @@ impl SessionHandle {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self
     where
-        F: FnOnce() -> Box<dyn FontMetrics + Send> + Send + 'static,
+        F: Fn() -> Result<Box<dyn FontMetrics + Send>, String> + Send + Sync + 'static,
     {
         Self::start_with_hint(origin, config, cli, fonts_factory, wake, None)
     }
@@ -561,7 +583,7 @@ impl SessionHandle {
         hint: Option<InitialAttachHint>,
     ) -> Self
     where
-        F: FnOnce() -> Box<dyn FontMetrics + Send> + Send + 'static,
+        F: Fn() -> Result<Box<dyn FontMetrics + Send>, String> + Send + Sync + 'static,
     {
         let start = origin;
         let (tx, rx) = mpsc::channel();
@@ -578,7 +600,7 @@ impl SessionHandle {
         let session = Session::new(
             config,
             cli,
-            Box::new(fonts_factory),
+            Arc::new(fonts_factory),
             shared.clone(),
             tx.clone(),
             hint,
@@ -784,8 +806,8 @@ struct Session {
     config: Config,
     cli: CliArgs,
     fonts: Box<dyn FontMetrics + Send>,
-    /// Builds the real `fonts` once Neovim is spawning.
-    fonts_factory: Option<FontsFactory>,
+    /// Builds the real `fonts` once Neovim is spawning, and every measurer.
+    fonts_factory: FontsFactory,
     shared: Arc<Shared>,
     tx: Sender<Msg>,
     conn: Option<Connection>,
@@ -807,9 +829,9 @@ struct Session {
     font_changes: Vec<(FontRole, FontSpec)>,
     restart_banner: Option<StatusBanner>,
     notice_banner: Option<StatusBanner>,
-    width_banner: Option<StatusBanner>,
     shown_banner: Option<StatusBanner>,
     lua_grid_synced: bool,
+    widths: AutoWidths,
     mouse_grab: Option<u64>,
     pending_focus: Option<(i64, u64, Instant)>,
     last_main_winid: Option<i64>,
@@ -834,9 +856,14 @@ impl Session {
             ..CellMetrics::default()
         };
         Self {
-            fonts_factory: Some(fonts_factory),
-            grid: GridManager::new(config.elastic.clone(), true),
+            fonts_factory,
+            grid: GridManager::default(),
             browser: BrowserManager::new(config.browser.clone(), 0, false),
+            widths: AutoWidths::new(
+                &config.cellwidths,
+                config.font.editor.clone(),
+                cli.cache_dir.as_deref(),
+            ),
             config,
             cli,
             fonts,
@@ -858,7 +885,6 @@ impl Session {
             font_changes: Vec::new(),
             restart_banner: None,
             notice_banner: None,
-            width_banner: None,
             shown_banner: None,
             lua_grid_synced: false,
             mouse_grab: None,
@@ -873,10 +899,12 @@ impl Session {
     }
 
     fn load_fonts(&mut self) {
-        if let Some(factory) = self.fonts_factory.take() {
-            self.fonts = factory();
-            self.cell = self.fonts.primary_cell_metrics(FontRole::Editor, self.dpi);
+        match (self.fonts_factory)() {
+            Ok(fonts) => self.fonts = fonts,
+            // The UI's own font setup reports the failure and exits.
+            Err(e) => log::error!("fonts: {e}"),
         }
+        self.cell = self.fonts.primary_cell_metrics(FontRole::Editor, self.dpi);
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
@@ -1155,26 +1183,25 @@ impl Session {
         }
         match message {
             LuaMessage::Grid { method, payload } => {
-                let applied = self
+                if self
                     .grid
-                    .apply_lua_notification(generation, &method, &payload);
-                if method == "vima_grid_snapshot" {
-                    self.lua_grid_synced = true;
-                }
-                self.update_width_notice();
-                if (applied || method == "vima_grid_snapshot")
-                    && self.latest.generation > 0
-                    && !self.grid.has_pending_redraw()
+                    .apply_lua_notification(generation, &method, &payload)
                 {
-                    let changed = self.grid.flush_lua_changes(
-                        &mut *self.fonts,
-                        self.cell.cell_width,
-                        self.dpi,
-                    );
-                    if changed || (method == "vima_grid_snapshot" && !self.latest.lua_grid_synced) {
-                        let snapshot = self.build_snapshot();
-                        self.publish_snapshot(snapshot);
-                    }
+                    self.lua_grid_synced |= method == "vima_grid_snapshot";
+                    self.publish_lua_changes();
+                }
+            }
+            LuaMessage::CellWidths { supported, .. } => {
+                let action = self.widths.on_support(supported);
+                self.run_widths(action);
+                self.publish_lua_changes();
+            }
+            LuaMessage::CellWidthsApplied { seq, error, .. } => {
+                if let Some(error) = error {
+                    log::warn!("setcellwidths: {error}");
+                }
+                if self.widths.on_applied(seq) {
+                    self.publish_lua_changes();
                 }
             }
             LuaMessage::ModeChanged { new_mode, .. } => self.on_mode(&new_mode),
@@ -1202,6 +1229,60 @@ impl Session {
                 );
             }
             LuaMessage::BrowserCmd { .. } => {}
+        }
+    }
+
+    /// Present what Lua changed (a grid's font, settling) without waiting
+    /// for Neovim's next flush, unless a redraw batch is only partly staged.
+    fn publish_lua_changes(&mut self) {
+        if self.latest.generation == 0 || self.grid.has_pending_redraw() {
+            return;
+        }
+        let roles_changed = self.grid.classify();
+        if roles_changed {
+            self.grid.take_dirty_rows();
+        }
+        if roles_changed || self.lua_settled() != self.latest.lua_settled {
+            let snapshot = self.build_snapshot();
+            self.publish_snapshot(snapshot);
+        }
+    }
+
+    fn lua_settled(&self) -> bool {
+        self.lua_grid_synced && self.widths.settled()
+    }
+
+    /// Carry out the next step of the automatic cell widths.
+    fn run_widths(&mut self, action: cellwidths::Action) {
+        match action {
+            cellwidths::Action::Nothing => {}
+            cellwidths::Action::Apply { seq, wide } => {
+                if let Some(conn) = &self.conn {
+                    let params = lua_bridge::cellwidths_apply_call(conn.generation, seq, &wide);
+                    conn.notify("nvim_exec_lua", params);
+                }
+            }
+            cellwidths::Action::Measure { key, font } => {
+                // Off the session thread: redraws and input keep flowing while
+                // a font is measured for the first time.
+                let factory = self.fonts_factory.clone();
+                let candidates = self.widths.candidates();
+                let tx = self.tx.clone();
+                let spawned =
+                    thread::Builder::new()
+                        .name("vima-cellwidths".into())
+                        .spawn(move || {
+                            let result = factory().map(|mut fonts| {
+                                fonts.set_font_spec(FontRole::Editor, font);
+                                cellwidths::measure(&mut *fonts, &candidates)
+                            });
+                            let _ = tx
+                                .send(Msg::Async(AsyncResult::CellWidthsMeasured { key, result }));
+                        });
+                if let Err(e) = spawned {
+                    log::warn!("cell widths not measured: {e}");
+                }
+            }
         }
     }
 
@@ -1289,11 +1370,10 @@ impl Session {
                             fallbacks,
                         };
                         self.fonts.set_font_spec(FontRole::Editor, spec.clone());
-                        self.font_changes.push((FontRole::Editor, spec));
+                        self.font_changes.push((FontRole::Editor, spec.clone()));
                         self.cell = self.fonts.primary_cell_metrics(FontRole::Editor, self.dpi);
-                        // Re-measure every row at this same flush, so the UI
-                        // needs no extra resize round trip for a new font.
-                        self.grid.invalidate_layouts();
+                        let action = self.widths.on_font(spec);
+                        self.run_widths(action);
                     }
                     self.apply(event);
                 }
@@ -1309,8 +1389,7 @@ impl Session {
     }
 
     fn apply(&mut self, event: RedrawEvent) -> bool {
-        self.grid
-            .apply_event(event, &mut *self.fonts, self.cell.cell_width, self.dpi)
+        self.grid.apply_event(event)
     }
 
     fn on_restart_event(&mut self, listen_addr: String, chan_config: Value) {
@@ -1405,7 +1484,6 @@ impl Session {
             }
         }
 
-        self.update_width_notice();
         let snapshot = self.build_snapshot();
         self.publish_snapshot(snapshot);
     }
@@ -1471,18 +1549,6 @@ impl Session {
         }
     }
 
-    fn update_width_notice(&mut self) {
-        let notice = self
-            .grid
-            .width_env
-            .env_violation_reason()
-            .map(|reason| StatusBanner::new(BannerKind::Warning, reason));
-        if notice != self.width_banner {
-            self.width_banner = notice;
-            self.sync_banner();
-        }
-    }
-
     fn clear_notice(&mut self) {
         if self.notice_banner.take().is_some() {
             self.sync_banner();
@@ -1493,7 +1559,6 @@ impl Session {
         self.restart_banner
             .clone()
             .or_else(|| self.notice_banner.clone())
-            .or_else(|| self.width_banner.clone())
     }
 
     fn sync_banner(&mut self) {
@@ -1526,7 +1591,6 @@ impl Session {
                         cols: g.cols,
                         rows: g.rows,
                         cells: g.cells.clone(),
-                        row_layouts: g.row_layouts.clone(),
                         winid: g.winid,
                         font_role: self.grid.font_role_for_grid(*id),
                         version: self.grid_version,
@@ -1548,7 +1612,7 @@ impl Session {
             .grid
             .popupmenu
             .as_ref()
-            .and_then(|p| popupmenu_surface(p, &surfaces, &self.grid, self.cell));
+            .and_then(|p| popupmenu_surface(p, &surfaces, self.cell));
         RenderSnapshot {
             generation: self.conn.as_ref().map_or(0, |c| c.generation),
             default_colors: self.grid.hl_table.defaults,
@@ -1569,7 +1633,7 @@ impl Session {
             font_changes: std::mem::take(&mut self.font_changes),
             dirty_rows: changed,
             input_enabled: self.input_enabled(),
-            lua_grid_synced: self.lua_grid_synced,
+            lua_settled: self.lua_settled(),
         }
     }
 
@@ -1655,11 +1719,11 @@ impl Session {
         let generation = client.generation;
 
         // Rebuild every association for the new server before it draws.
-        self.grid = GridManager::new(self.config.elastic.clone(), true);
+        self.grid = GridManager::default();
         self.grid_cache.clear();
         self.lua_grid_synced = false;
+        self.widths.on_connection();
         self.notice_banner = None;
-        self.width_banner = None;
         self.mouse_grab = None;
         self.pending_focus = None;
         self.last_main_winid = None;
@@ -1778,9 +1842,6 @@ impl Session {
             C::DpiChanged { dpi } => {
                 self.dpi = dpi;
                 self.cell = self.fonts.primary_cell_metrics(FontRole::Editor, dpi);
-                // Layouts are recomputed against the new metrics at the next
-                // flush, which the UI's following resize request triggers.
-                self.grid.invalidate_layouts();
             }
             C::BrowserHostReady { id } => {
                 let (actions, events) = self.browser.on_host_ready(id);
@@ -2013,16 +2074,11 @@ impl Session {
             .iter()
             .find(|s| s.grid_id == grid_id && s.window_id == window_id)?;
         let grid = self.latest.grids.get(&grid_id)?;
-        let line_h = self.latest.cell_metrics.line_height.max(1.0);
-        let cell_w = self.latest.cell_metrics.cell_width.max(1.0);
-        let row = ((y - surface.rect.y) / line_h).max(0.0) as usize;
-        let row = row.min(grid.rows.saturating_sub(1));
-        let local_x = (x - surface.rect.x).max(0.0);
-        let col = grid
-            .row_layouts
-            .get(row)
-            .and_then(|l| l.x_to_col(local_x, grid.row(row)))
-            .unwrap_or_else(|| ((local_x / cell_w) as usize).min(grid.cols.saturating_sub(1)));
+        let (row, col) = grid.cell_at(
+            x - surface.rect.x,
+            y - surface.rect.y,
+            self.latest.cell_metrics,
+        )?;
         Some((grid_id, row, col))
     }
 
@@ -2088,6 +2144,18 @@ impl Session {
                     self.focus.on_set_current_win_result(focus_generation, ok);
                 }
             }
+            AsyncResult::CellWidthsMeasured { key, result } => match result {
+                Ok(wide) => {
+                    let action = self.widths.on_measured(key, wide);
+                    self.run_widths(action);
+                    self.publish_lua_changes();
+                }
+                Err(e) => {
+                    log::warn!("cell widths not measured: {e}");
+                    self.widths.on_measure_failed(&key);
+                    self.publish_lua_changes();
+                }
+            },
         }
         Ok(())
     }
@@ -2127,32 +2195,11 @@ fn grid_origin(
                 return None;
             }
             let (window, anchor) = grid_origin(grid, detach, cell, f.anchor_grid, depth + 1)?;
-            let elastic_layout = if f.anchor_row >= 0.0 {
-                let row_idx = f.anchor_row.floor() as usize;
-                grid.grids
-                    .get(&f.anchor_grid)
-                    .and_then(|ag| ag.row_layouts.get(row_idx))
-                    .filter(|l| l.is_elastic)
-            } else {
-                None
-            };
-            if elastic_layout.is_none()
-                && window == WindowId::MAIN
-                && f.screen_row >= 0
-                && f.screen_col >= 0
-            {
+            if window == WindowId::MAIN && f.screen_row >= 0 && f.screen_col >= 0 {
                 (window, point(f.screen_col as f32, f.screen_row as f32))
             } else {
                 let (w, h) = (g.cols as f32 * cw, g.rows as f32 * lh);
-                let col_px = match elastic_layout {
-                    Some(layout) if f.anchor_col >= 0.0 => {
-                        let col_i = f.anchor_col.floor() as usize;
-                        let frac = (f.anchor_col - col_i as f64) as f32;
-                        layout.col_to_x(col_i) + frac * cw
-                    }
-                    _ => f.anchor_col as f32 * cw,
-                };
-                let mut x = anchor.x + col_px;
+                let mut x = anchor.x + f.anchor_col as f32 * cw;
                 let mut y = anchor.y + f.anchor_row as f32 * lh;
                 if matches!(f.anchor, FloatAnchor::NE | FloatAnchor::SE) {
                     x -= w;
@@ -2211,7 +2258,6 @@ fn compute_surfaces(
 fn popupmenu_surface(
     pum: &Popupmenu,
     surfaces: &[GridSurface],
-    grid: &GridManager,
     cell: CellMetrics,
 ) -> Option<PopupmenuSurface> {
     const MAX_ROWS: usize = 15;
@@ -2241,14 +2287,7 @@ fn popupmenu_surface(
     let visible = pum.items.len().min(MAX_ROWS);
     let (cw, lh) = (cell.cell_width, cell.line_height);
     let height = visible as f32 * lh;
-    let x = anchor.rect.x
-        + grid
-            .grids
-            .get(&anchor_grid)
-            .and_then(|g| g.row_layouts.get(pum.row.max(0) as usize))
-            .map_or(pum.col.max(0) as f32 * cw, |l| {
-                l.col_to_x(pum.col.max(0) as usize)
-            });
+    let x = anchor.rect.x + pum.col.max(0) as f32 * cw;
     let row_y = anchor.rect.y + pum.row.max(0) as f32 * lh;
     let mut y = row_y + lh;
     if y + height > window_height && row_y - height >= 0.0 {
@@ -2310,6 +2349,10 @@ mod tests {
     use crate::rpc::{RpcMessage, read_message, write_message};
     use std::net::{TcpListener, TcpStream};
 
+    fn mock_fonts() -> Result<Box<dyn FontMetrics + Send>, String> {
+        Ok(Box::new(gui_platform::MockFontMetrics))
+    }
+
     fn notification(peer: &mut TcpStream) -> (String, Vec<Value>) {
         let Some(RpcMessage::Notification { method, params }) = read_message(peer).unwrap() else {
             panic!("expected a notification");
@@ -2332,12 +2375,7 @@ mod tests {
         if allow_browser {
             config.browser.allowed_remote_targets = vec![addr];
         }
-        let handle = SessionHandle::start(
-            config,
-            CliArgs::default(),
-            Box::new(gui_platform::MockFontMetrics),
-            || {},
-        );
+        let handle = SessionHandle::start(config, CliArgs::default(), mock_fonts, || {});
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(CALL_TIMEOUT)).unwrap();
         assert_eq!(notification(&mut peer).0, "nvim_set_client_info");
@@ -2499,7 +2537,7 @@ mod tests {
             Instant::now(),
             config,
             CliArgs::default(),
-            || Box::new(gui_platform::MockFontMetrics),
+            mock_fonts,
             || {},
             Some(InitialAttachHint {
                 cols,
@@ -2643,10 +2681,7 @@ mod tests {
 
     #[test]
     fn surfaces_follow_placements() {
-        use crate::grid::GridManager;
-        use gui_platform::MockFontMetrics;
-        let mut gm = GridManager::new(Default::default(), true);
-        let mut fonts = MockFontMetrics;
+        let mut gm = GridManager::default();
         let events = parse_redraw_params(&[
             Value::Array(vec![
                 "grid_resize".into(),
@@ -2689,7 +2724,7 @@ mod tests {
             Value::Array(vec!["flush".into(), Value::Array(vec![])]),
         ]);
         for e in events {
-            gm.apply_event(e, &mut fonts, 10.0, DpiScale::DEFAULT);
+            gm.apply_event(e);
         }
         let mut detach = WindowDetachManager::new();
         detach.on_win_external_pos(4, 1002, 6, 3);
@@ -2710,89 +2745,6 @@ mod tests {
         assert_eq!(by_id(3).layer, SurfaceLayer::Float);
         assert_ne!(by_id(4).window_id, WindowId::MAIN);
         assert_eq!((by_id(4).rect.x, by_id(4).rect.y), (0.0, 0.0));
-    }
-
-    #[test]
-    fn float_anchored_on_elastic_row_uses_col_x() {
-        use crate::grid::GridManager;
-        use gui_platform::MockFontMetrics;
-        let mut gm = GridManager::new(Default::default(), true);
-        let mut fonts = MockFontMetrics;
-        let events = parse_redraw_params(&[
-            Value::Array(vec![
-                "grid_resize".into(),
-                Value::Array(vec![1.into(), 20.into(), 10.into()]),
-                Value::Array(vec![2.into(), 10.into(), 5.into()]),
-                Value::Array(vec![3.into(), 4.into(), 2.into()]),
-            ]),
-            Value::Array(vec![
-                "win_pos".into(),
-                Value::Array(vec![
-                    2.into(),
-                    1000.into(),
-                    1.into(),
-                    2.into(),
-                    10.into(),
-                    5.into(),
-                ]),
-            ]),
-            Value::Array(vec![
-                "grid_line".into(),
-                Value::Array(vec![
-                    2.into(),
-                    0.into(),
-                    0.into(),
-                    Value::Array(vec![
-                        Value::Array(vec!["A".into()]),
-                        Value::Array(vec!["①".into()]),
-                        Value::Array(vec!["B".into()]),
-                    ]),
-                    false.into(),
-                ]),
-            ]),
-            Value::Array(vec![
-                "win_float_pos".into(),
-                Value::Array(vec![
-                    3.into(),
-                    1001.into(),
-                    "NW".into(),
-                    2.into(),
-                    0.into(),
-                    2.into(),
-                    true.into(),
-                    50.into(),
-                    1.into(),
-                    1.into(),
-                    4.into(),
-                ]),
-            ]),
-            Value::Array(vec!["flush".into(), Value::Array(vec![])]),
-        ]);
-        for e in events {
-            gm.apply_event(e, &mut fonts, 10.0, DpiScale::DEFAULT);
-        }
-        assert!(gm.apply_lua_notification(
-            1,
-            "vima_win_meta",
-            &Value::Map(vec![
-                ("generation".into(), 1.into()),
-                ("winid".into(), 1000.into()),
-                ("bufnr".into(), 1.into()),
-                ("buftype".into(), "".into()),
-                ("filetype".into(), "text".into()),
-            ])
-        ));
-        assert!(gm.flush_lua_changes(&mut fonts, 10.0, DpiScale::DEFAULT));
-        let detach = WindowDetachManager::new();
-        let cell = CellMetrics {
-            cell_width: 10.0,
-            line_height: 20.0,
-            ..CellMetrics::default()
-        };
-        let surfaces = compute_surfaces(&gm, &detach, cell);
-        let float = surfaces.iter().find(|s| s.grid_id == 3).unwrap();
-        // Grid 2 starts at x=20; `A`(10) + `①`(16) puts col 2 at 20 + 26 = 46 (not 40).
-        assert_eq!((float.rect.x, float.rect.y), (46.0, 20.0));
     }
 
     #[test]
@@ -2858,10 +2810,24 @@ mod tests {
         else {
             panic!("expected initial RedrawReady");
         };
-        assert!(!snapshot.lua_grid_synced);
-        assert!(!snapshot.grids[&2].row_layouts[0].is_elastic);
+        assert!(!snapshot.lua_settled);
+        assert_eq!(snapshot.grids[&2].font_role, FontRole::Editor);
 
-        // Sending vima_grid_snapshot triggers an immediate RedrawReady with elastic layout.
+        // A Neovim without terminal width isolation takes no cell widths:
+        // nothing to wait for there. Nothing is published yet either.
+        write_message(
+            &mut peer,
+            &RpcMessage::Notification {
+                method: "vima_cellwidths".into(),
+                params: vec![Value::Map(vec![
+                    ("generation".into(), 1.into()),
+                    ("supported".into(), false.into()),
+                ])],
+            },
+        )
+        .unwrap();
+        // The window classification redraws at once with the terminal font
+        // and completes what Lua does on attach.
         write_message(
             &mut peer,
             &RpcMessage::Notification {
@@ -2872,9 +2838,7 @@ mod tests {
                         "windows".into(),
                         Value::Array(vec![Value::Map(vec![
                             ("winid".into(), 1000.into()),
-                            ("bufnr".into(), 1.into()),
-                            ("buftype".into(), "".into()),
-                            ("filetype".into(), "text".into()),
+                            ("buftype".into(), "terminal".into()),
                         ])]),
                     ),
                 ])],
@@ -2885,8 +2849,8 @@ mod tests {
         else {
             panic!("expected Lua-triggered RedrawReady");
         };
-        assert!(snapshot.lua_grid_synced);
-        assert!(snapshot.grids[&2].row_layouts[0].is_elastic);
+        assert!(snapshot.lua_settled);
+        assert_eq!(snapshot.grids[&2].font_role, FontRole::Terminal);
 
         // Open browser in pane mode -> Create + UpdateBounds emitted right away.
         write_message(
@@ -2998,6 +2962,109 @@ mod tests {
     }
 
     #[test]
+    fn supported_neovim_gets_measured_widths_again_for_each_font() {
+        let (handle, mut peer, msgid) = pending_api_info();
+        write_message(
+            &mut peer,
+            &RpcMessage::Response {
+                msgid,
+                error: Value::Nil,
+                result: Value::Array(vec![1.into(), Value::Map(vec![])]),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            handle.wait_event(CALL_TIMEOUT),
+            Some(CoreToUiEvent::Attached { .. })
+        ));
+        assert_eq!(notification(&mut peer).0, "nvim_exec_lua", "vima._attach");
+        let send = |peer: &mut TcpStream, method: &str, params: Vec<Value>| {
+            write_message(
+                peer,
+                &RpcMessage::Notification {
+                    method: method.into(),
+                    params,
+                },
+            )
+            .unwrap();
+        };
+        let lua = |entries: Vec<(&str, Value)>| {
+            vec![Value::Map(
+                entries.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            )]
+        };
+        let frame = |handle: &SessionHandle| loop {
+            match handle.wait_event(CALL_TIMEOUT) {
+                Some(CoreToUiEvent::RedrawReady { snapshot, .. }) => break snapshot,
+                Some(_) => {}
+                None => panic!("no frame"),
+            }
+        };
+        let flush = Value::Array(vec!["flush".into(), Value::Array(vec![])]);
+        send(&mut peer, "redraw", vec![flush.clone()]);
+        assert!(!frame(&handle).lua_settled);
+        send(
+            &mut peer,
+            "vima_grid_snapshot",
+            lua(vec![
+                ("generation", 1.into()),
+                ("windows", Value::Array(vec![])),
+            ]),
+        );
+        send(
+            &mut peer,
+            "vima_cellwidths",
+            lua(vec![("generation", 1.into()), ("supported", true.into())]),
+        );
+        // MockFontMetrics draws ※, ① and │ wider than 1.5 cells.
+        let applied = |seq: u64| {
+            Value::Array(vec![
+                1.into(),
+                seq.into(),
+                Value::Array(
+                    [0x203B, 0x2460, 0x2502]
+                        .map(|cp: u32| Value::Array(vec![cp.into(), cp.into()]))
+                        .into(),
+                ),
+            ])
+        };
+        let (method, params) = notification(&mut peer);
+        assert_eq!(method, "nvim_exec_lua");
+        assert!(params[0].as_str().unwrap().contains("vima.cellwidths"));
+        assert_eq!(params[1], applied(1));
+        // Not settled while the widths are on their way: the redraw they cause
+        // is still startup work.
+        assert!(!handle.drain_events().iter().any(|e| matches!(
+            e,
+            CoreToUiEvent::RedrawReady { snapshot, .. } if snapshot.lua_settled
+        )));
+        // Settled once Neovim reports the widths in place.
+        send(
+            &mut peer,
+            "vima_cellwidths_applied",
+            lua(vec![("generation", 1.into()), ("seq", 1.into())]),
+        );
+        assert!(frame(&handle).lua_settled);
+        // A new 'guifont' is measured and applied again.
+        send(
+            &mut peer,
+            "redraw",
+            vec![
+                Value::Array(vec![
+                    "option_set".into(),
+                    Value::Array(vec!["guifont".into(), "Other Mono:h13".into()]),
+                ]),
+                flush,
+            ],
+        );
+        let snapshot = frame(&handle);
+        assert_eq!(snapshot.font_changes[0].1.family, "Other Mono");
+        let (method, params) = notification(&mut peer);
+        assert_eq!(method, "nvim_exec_lua");
+        assert_eq!(params[1], applied(2));
+    }
+
+    #[test]
     fn notice_banner_survives_flush_and_eof_during_rebuilding_shows_retry() {
         let shared = Arc::new(Shared {
             events: Mutex::default(),
@@ -3013,7 +3080,7 @@ mod tests {
         let mut s = Session::new(
             Config::default(),
             CliArgs::default(),
-            Box::new(|| Box::new(gui_platform::MockFontMetrics)),
+            Arc::new(mock_fonts),
             shared.clone(),
             tx,
             None,

@@ -424,15 +424,18 @@ impl FontMetrics for DirectWriteShaper {
         self.cells.insert((role, dpi.dpi), cell);
         cell
     }
-    fn measure_cluster_advance(
-        &mut self,
-        role: FontRole,
-        style: FontStyle,
-        text: &str,
-        dpi: DpiScale,
-    ) -> f32 {
-        self.shape_cluster(role, style, text, dpi)
-            .map_or(0., |run| run.total_advance)
+    fn advance_in_cells(&mut self, role: FontRole, ch: char) -> f32 {
+        // Ideal (natural) advances scale with the em size, so the ratio to the
+        // unsnapped primary cell width is the same at every DPI.
+        let dpi = DpiScale::DEFAULT;
+        let mut advance = |text: &str| {
+            self.shape_cluster(role, FontStyle::default(), text, dpi)
+                .map_or(0., |run| run.total_advance)
+        };
+        let cell = advance("M");
+        let mut buf = [0; 4];
+        let glyph = advance(ch.encode_utf8(&mut buf));
+        if cell > 0. { glyph / cell } else { 1. }
     }
     fn set_font_spec(&mut self, role: FontRole, spec: FontSpec) {
         match role {
@@ -451,6 +454,7 @@ impl FontMetrics for DirectWriteShaper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gui_platform::glyph_cells;
     #[test]
     fn snapped_metrics_and_real_cluster_advances() {
         let config = FontConfig::default();
@@ -461,9 +465,10 @@ mod tests {
             assert_eq!(cell.cell_width.fract(), 0.);
             assert_eq!(cell.line_height.fract(), 0.);
             assert!(cell.line_height > cell.baseline && cell.baseline > 0.);
-            let [ascii, circled, kana] = ["A", "①", "あ"]
-                .map(|s| fonts.measure_cluster_advance(role, FontStyle::default(), s, dpi));
-            assert!(ascii > 0. && circled > 0. && kana > 0.);
+            let ascii = fonts
+                .shape_cluster(role, FontStyle::default(), "A", dpi)
+                .unwrap()
+                .total_advance;
             assert!((ascii - cell.cell_width).abs() < 1.);
             assert!(
                 fonts
@@ -471,6 +476,25 @@ mod tests {
                     .is_some()
             );
         }
+        // Cascadia Mono draws A and the box-drawing │ in one cell, Consolas
+        // (the first fallback with it) ①; ※ and あ come from BIZ UDGothic at a
+        // full em: two cells.
+        for (ch, cells) in [('A', 1), ('│', 1), ('①', 1), ('※', 2), ('あ', 2)] {
+            let ratio = fonts.advance_in_cells(role, ch);
+            assert_eq!(glyph_cells(ratio), cells, "{ch}: {ratio}");
+        }
+        // The ratio is to the unsnapped primary cell (Cascadia Mono's M), the
+        // same at every DPI.
+        assert!((fonts.advance_in_cells(role, 'A') - 1.).abs() < 1e-4);
+        let dpi = DpiScale::from_dpi(144);
+        let mut advance = |s| {
+            fonts
+                .shape_cluster(role, FontStyle::default(), s, dpi)
+                .unwrap()
+                .total_advance
+        };
+        let at_144 = advance("あ") / advance("M");
+        assert!((fonts.advance_in_cells(role, 'あ') - at_144).abs() < 1e-3);
         let old = fonts.primary_cell_metrics(FontRole::Ui, DpiScale::DEFAULT);
         fonts.set_font_spec(
             role,
