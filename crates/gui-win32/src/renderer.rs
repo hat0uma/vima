@@ -14,7 +14,7 @@ use windows::Win32::Graphics::{
     DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
 };
 use windows_core::{Interface, Result};
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Vector2;
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> RectF {
     RectF {
@@ -245,44 +245,6 @@ impl Renderer {
         }
         Ok(run.total_advance)
     }
-    /// Draw a grid glyph within `room` px from `origin`: one wider than that is
-    /// scaled down uniformly about (`origin.X`, `mid_y`) to fit.
-    #[allow(clippy::too_many_arguments)]
-    fn fitted_glyph(
-        &mut self,
-        origin: Vector2,
-        text: &str,
-        role: FontRole,
-        style: FontStyle,
-        dpi: DpiScale,
-        fg: Color,
-        room: f32,
-        mid_y: f32,
-    ) -> Result<()> {
-        let Some(run) = self.fonts.shape_cluster(role, style, text, dpi) else {
-            return Ok(());
-        };
-        let brush = Self::brush(&self.dc, &mut self.brushes, fg)?;
-        let advance = run.total_advance;
-        if advance <= room + 0.5 {
-            run.with_run(|run| unsafe {
-                self.dc
-                    .DrawGlyphRun(origin, run, None, brush, DWRITE_MEASURING_MODE_NATURAL)
-            });
-            return Ok(());
-        }
-        let scale = room / advance;
-        let mut base = Matrix3x2::identity();
-        unsafe { self.dc.GetTransform(&mut base) };
-        let fit = Matrix3x2::scale_around(scale, scale, point(origin.X, mid_y));
-        unsafe { self.dc.SetTransform(&(fit * base)) };
-        run.with_run(|run| unsafe {
-            self.dc
-                .DrawGlyphRun(origin, run, None, brush, DWRITE_MEASURING_MODE_NATURAL)
-        });
-        unsafe { self.dc.SetTransform(&base) };
-        Ok(())
-    }
     fn label(&mut self, r: RectF, text: &str, cell: CellMetrics, fg: Color) -> Result<()> {
         self.clip(r, |this| {
             let mut x = r.x;
@@ -387,28 +349,17 @@ impl Renderer {
                         .get(col + 1)
                         .is_some_and(|next| next.is_wide_continuation);
                     let r = span(col, col + 1 + usize::from(wide));
+                    // Unclipped from the cell origin: a glyph wider than its
+                    // cells (a Nerd Font icon before a blank) overhangs the
+                    // next cell, whose background is already painted.
                     if c.text != " " {
-                        // A glyph wider than its cells (a Nerd Font icon is
-                        // 1em in a 1-cell slot) may overhang the next cell only
-                        // when that cell is blank, as terminals do; otherwise it
-                        // is scaled down to its own cells instead of covering
-                        // the next character (a quote, a 'listchars' dot).
-                        let next_blank =
-                            !wide && cells.get(col + 1).is_some_and(|next| next.text == " ");
-                        let room = if next_blank {
-                            span(col, col + 2).width
-                        } else {
-                            r.width
-                        };
-                        this.fitted_glyph(
+                        this.glyph(
                             point(r.x, y + cell.baseline),
                             &c.text,
                             grid.font_role,
                             style,
                             cell.dpi,
                             colors.fg,
-                            room,
-                            y + cell.line_height / 2.,
                         )?;
                     }
                     this.decorations(r, cell, colors)?;
@@ -449,7 +400,7 @@ impl Renderer {
                             if !c.is_wide_continuation && c.text != " " {
                                 let hl = snap.hl_table.attr(c.hl_id);
                                 this.clip(r, |this| {
-                                    this.fitted_glyph(
+                                    this.glyph(
                                         point(r.x, y + cell.baseline),
                                         &c.text,
                                         grid.font_role,
@@ -459,9 +410,8 @@ impl Renderer {
                                         },
                                         cell.dpi,
                                         fg,
-                                        r.width,
-                                        y + cell.line_height / 2.,
                                     )
+                                    .map(|_| ())
                                 })?;
                             }
                             continue;
