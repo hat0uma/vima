@@ -8,8 +8,8 @@ Windows 向けにネイティブ最適化された高速 Neovim GUI ホスト。
 
 - **FR-1: Hybrid Elastic + ターミナルセル幅分離**
   - エディタグリッドとターミナルグリッドでフォント・セル幅計算を分離。
-  - エディタでは `①` や `※` などの Ambiguous 文字やアイコンをシェーピング後の実測送り幅で描画して後続セルをずらし（`col_x` 境界の二分探索）、ターミナルでは 1 論理列 = `cell_w` の厳密等幅を維持して TUI レイアウト崩れを防ぎます。
-  - `csv` / `markdown` など縦揃えを優先したい場面向けの厳密等幅トグル（`:VimaStrictMono`）も備えています。
+  - エディタでは `①` や `※` などの Ambiguous 文字やアイコンをシェーピング後の実測送り幅で描画して後続セルをずらし（`col_x` 境界の二分探索）、ターミナルでは 1 論理列 = `cell_w` の厳密等幅を維持して TUI レイアウト崩れを防ぎます。直後が空白の文字（行番号・サイン・折りたたみ列のアイコン等）は後続をずらさず空白へはみ出して描きます。
+  - `csv` / `tsv` / `markdown` / `table` は既定で厳密等幅です（`[elastic] strict_mono_filetypes`）。この README を vima で開いても `①` は広がりません。グリッド／filetype 単位の切替は `:VimaStrictMono` で行えます。
 - **FR-2: WebView2 Composition 内蔵ブラウザ & Lua SDK**
   - `ICoreWebView2CompositionController` により DirectComposition Visual Tree へ合成し、Neovim のフロートや補完ポップアップをブラウザの上に重ねて表示できます。
   - ブラウザは `window`（独立 OS ウィンドウ）/ `pane`（Neovim ウィンドウ追従ペイン）/ `float`（オーバーレイ）間で `attach` / `detach` 可能。未使用時は WebView2 を一切初期化しません（遅延初期化）。
