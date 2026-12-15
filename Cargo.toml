@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = ["crates/gui-platform", "crates/gui-core", "crates/gui-win32"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.lints.cargo]
+# Keep the RPC and Win32 dependency pins until their implementations inherit them.
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+gui-platform = { path = "crates/gui-platform" }
+gui-core = { path = "crates/gui-core" }
+rmpv = "=1.3.1"
+serde = { version = "=1.0.230", features = ["derive"] }
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+log = "=0.4.35"
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+windows-numerics = "=0.3.1"
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Diagnostics_ToolHelp",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = false

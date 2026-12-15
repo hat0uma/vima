@@ -1,0 +1,224 @@
+# Vima
+
+Windows 向けにネイティブ最適化された高速 Neovim GUI ホスト。無改造の標準 Neovim（`ambiwidth = "single"`）をコアに据え、DirectComposition / D3D11 / DirectWrite と WebView2 を組み合わせて、コード編集・日本語文書執筆・ターミナル操作・Web 閲覧を 1 つのセッションで統合します。
+
+---
+
+## 主な機能
+
+- **FR-1: Hybrid Elastic + ターミナルセル幅分離**
+  - エディタグリッドとターミナルグリッドでフォント・セル幅計算を分離。
+  - エディタでは `①` や `※` などの Ambiguous 文字やアイコンをシェーピング後の実測送り幅で描画して後続セルをずらし（`col_x` 境界の二分探索）、ターミナルでは 1 論理列 = `cell_w` の厳密等幅を維持して TUI レイアウト崩れを防ぎます。
+  - `csv` / `markdown` など縦揃えを優先したい場面向けの厳密等幅トグル（`:VimaStrictMono`）も備えています。
+- **FR-2: WebView2 Composition 内蔵ブラウザ & Lua SDK**
+  - `ICoreWebView2CompositionController` により DirectComposition Visual Tree へ合成し、Neovim のフロートや補完ポップアップをブラウザの上に重ねて表示できます。
+  - ブラウザは `window`（独立 OS ウィンドウ）/ `pane`（Neovim ウィンドウ追従ペイン）/ `float`（オーバーレイ）間で `attach` / `detach` 可能。未使用時は WebView2 を一切初期化しません（遅延初期化）。
+- **FR-3: `ext_multigrid` マルチ OS ウィンドウ分離・再統合**
+  - 通常分割ウィンドウやフロートウィンドウを独立した OS ウィンドウへ切り離し（`:VimaDetachWindow`）、元のレイアウトへ再統合（`:VimaReattachWindow`）できます。未保存バッファや実行中のターミナルジョブも維持されます。
+- **FR-4: 日本語 IME 自前プリエディット描画 & 候補ウィンドウ追従**
+  - OS 標準のコンポジション枠を抑制し、Overlay Layer 上に現在フォント・幅規則でプリエディット（文節下線・カーソル含む）を自前描画。`ImmSetCandidateWindow`（`CFS_EXCLUDE`）で変換候補ウィンドウをカーソル位置へ追従させます。
+- **FR-5: GUI / HWND / GPU を維持した `:restart`**
+  - Windows 上のローカル Neovim での `:restart` / `:restart!` / `ZR` に対応。ウィンドウ位置・サイズ・D3D11 デバイス・フォントキャッシュを保持したまま、新しい Neovim サーバーの名前付きパイプへ `nvim_chan_set` + `nvim_ui_attach` で再接続します。
+- **NFR-4: Windows 高速起動**
+  - 初期 DirectWrite メトリクス計測や `ShowWindow` 完了を待たずに Neovim（`nvim --embed`）を起動し、`D3D11CreateDevice` も非ブロッキングのバックグラウンドワーカーで並列初期化します。ブラウザ未使用時は WebView2 プロセスを生成しません。
+  - 起動中だけ一時的に優先度を上げ、ハイブリッド CPU で P コアに載りやすくします。`vima.exe`（非常駐モード）は `ABOVE_NORMAL_PRIORITY_CLASS` + EcoQoS 無効で起動し、初回描画（`first_drawn`）で元の優先度クラスへ戻します（`HIGH` / `REALTIME` で起動された場合は下げません）。ローカルの `nvim --embed` も同様に起動し、最初の `flush` で `NORMAL_PRIORITY_CLASS` + EcoQoS をシステム判断に戻すため、その後の `:terminal` や LSP は通常優先度で動きます。WSL / SSH / 既存サーバー接続と Resident Host（`--daemon`）プロセス自体は昇格しません。
+  - `--log-startup-timings` により起動計測 JSON（`hwnd_shown_ms`, `attach_sent_ms`, `first_flush_ms`, `idle_presents`, `gpu_ready_ms`, `nvim_spawned_ms`, `first_present_ms`、および `--use-daemon` 時の `launcher_ipc_ms`、`--gpu auto` で WARP からハードウェアへ移行した時の `hw_gpu_ready_ms`）を出力できます。
+  - 既定は非常駐起動（`use_daemon = false`）であり、オプションとして Resident Host モード（`--daemon` / `--use-daemon`）も備えます。
+
+---
+
+## アーキテクチャ
+
+| クレート / ディレクトリ | 役割 |
+| :--- | :--- |
+| `crates/gui-platform` | OS 非依存の抽象トレイト群（`FontMetrics`, `SurfaceCompositor`, `WebViewHost`, `WindowManager`, `PreeditState` 等） |
+| `crates/gui-core` | OS 非依存ロジック（msgpack-RPC、`ext_multigrid` 状態、Hybrid Elastic `col_x`、入力正規化、設定読み込み、ブラウザ論理モデル） |
+| `crates/gui-win32` | Windows 実装（`vima.exe` エントリポイント、Win32、DirectComposition、D3D11/D2D/DirectWrite、WebView2、IMM32） |
+| `runtime-lua/` | Neovim 用 Lua SDK（`require('vima')`, `require('vima.browser')`, ユーザーコマンド、ヘッドレス Lua テスト） |
+
+詳細な要件・技術決定事項は [doc/REQUIREMENTS.md](file:///C:/Users/hat0uma/Documents/vima/doc/REQUIREMENTS.md) および [doc/DECISIONS.md](file:///C:/Users/hat0uma/Documents/vima/doc/DECISIONS.md) を参照してください。
+
+---
+
+## ビルドとテスト
+
+前提環境: Windows 10 (Build 19041) 以降 / Windows 11、`x86_64-pc-windows-msvc`、Rust (`1.100.1`)、Neovim（ローカル確認時は `0.13-dev` 以降で `:restart` / `nvim_chan_set` 対応）。
+
+```powershell
+# リリースビルド (target\release\vima.exe)
+cargo build --release --bin vima
+
+# Rust ワークスペース全体のユニットテスト
+cargo test --workspace
+
+# Neovim Lua SDK ヘッドレステスト
+nvim --headless --clean -u NONE -l runtime-lua/tests/run_tests.lua
+
+# 起動時間ベンチマーク (30 回計測)
+pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
+```
+
+---
+
+## 使い方
+
+```powershell
+# ローカルの Neovim でファイルを開く
+vima.exe README.md
+
+# Neovim 設定を読み込まずに起動 (--clean 等の不明なオプションは Neovim へ転送)
+vima.exe --clean README.md
+
+# WSL 上の Neovim に接続 (ディストロ指定 / 既定ディストロ)
+vima.exe --wsl Ubuntu README.md
+vima.exe --wsl -- README.md
+
+# SSH 経由でリモートの Neovim に接続
+vima.exe --ssh user@editor
+
+# 既存の Neovim RPC サーバーへアタッチ
+vima.exe --server 127.0.0.1:7777
+vima.exe --server \\.\pipe\vima
+
+# Hybrid Elastic を無効化して厳密等幅で起動
+vima.exe --no-elastic README.md
+
+# 起動タイミング計測ログを出力 / GPU 初期化遅延をテスト / GPU バックエンド指定
+vima.exe --log-startup-timings README.md
+vima.exe --delay-gpu-init-ms 200 README.md
+vima.exe --gpu warp README.md
+
+# オプション: Resident Host モード (既定では無効)
+vima.exe --daemon
+vima.exe --use-daemon README.md
+vima.exe --use-daemon --wait README.md
+vima.exe --daemon-status
+vima.exe --daemon-stop
+
+# 設定ファイルを明示指定
+vima.exe --config path\to\config.toml README.md
+```
+
+その他の GUI フラグ:
+- `--nvim <bin>`: Neovim 実行ファイルを指定
+- `--runtime-lua <dir>`: Lua SDK パスを上書き
+- `--gpu <auto|warp|hardware>`: GPU バックエンドを選択（既定 `auto` は WARP で初回描画した後、低優先度ワーカーで作成した既定ハードウェアアダプタへスワップチェーンをちらつきなく移行。既定アダプタが Intel GPU の場合は WARP のまま。`warp` は WARP のみ、`hardware` は最初から既定ハードウェアアダプタ + WARP フォールバック。`--daemon` では `auto` も `hardware` と同様に最初からハードウェア。他アダプタの自動選択は行わない）
+- `--log-startup-timings`: 起動タイミング計測 JSON を出力（`first_present_ms`、`--use-daemon` 時は `launcher_ipc_ms`、WARP からハードウェアへ移行した場合は `hw_gpu_ready_ms` 等を含む）
+- `--delay-gpu-init-ms <ms>`: GPU 初期化遅延をテスト（既定 `0`）
+- `--bench-auto-exit-ms <ms>`: ベンチマーク用の自動終了時間（ms）を指定
+- `--daemon`: Resident Host として起動（既定無効）
+- `--use-daemon`: 起動中の Resident Host があれば新規セッションを開き、なければ通常起動へフォールバック
+- `--daemon-status` / `--daemon-stop`: 起動中の Resident Host の状態確認 / 終了
+- `--daemon-pipe <name>`: Resident Host の名前付きパイプ名を指定（既定 `\\.\pipe\vima-host-<USERNAME>`）
+- `--wait`: `--use-daemon` と併用し、起動したセッションが終了するまで待機
+- `--`: 以降をすべて Neovim 引数として渡す
+
+---
+
+## 設定ファイル (`%APPDATA%\vima\config.toml`)
+
+存在しない場合は以下の既定値で動作します。必要な項目のみ記述できます。
+
+```toml
+[font.editor]
+family = "Cascadia Mono"
+size_pt = 12.0
+fallbacks = ["Consolas", "BIZ UDGothic", "Yu Gothic UI", "Meiryo", "Segoe UI Emoji"]
+
+[font.terminal]
+family = "Cascadia Mono"
+size_pt = 12.0
+fallbacks = ["Consolas", "MS Gothic"]
+
+# 省略時はエディタ設定を使用
+# [font.ui]
+# family = "Segoe UI"
+# size_pt = 10.0
+
+[elastic]
+enabled = true
+strict_mono_filetypes = ["csv", "tsv", "markdown", "table"]
+whitespace_absorption = false
+
+[connection.local]
+nvim_bin = "nvim"
+extra_args = []
+
+# WSL / SSH / 既存サーバーを使う場合の例:
+# [connection.wsl]
+# distro = "Ubuntu"
+# nvim_bin = "nvim"
+# extra_args = []
+#
+# [connection.ssh]
+# host = "user@editor"
+# port = 22
+# nvim_bin = "nvim"
+# extra_args = []
+#
+# connection = { address = "127.0.0.1:7777" }
+
+[browser]
+allow_local = true
+allowed_remote_targets = []
+allowed_script_origins = []
+
+[startup]
+cols = 100
+rows = 35
+width = 1280
+height = 800
+log_startup_timings = false
+delay_gpu_init_ms = 0
+gpu = "auto"
+use_daemon = false
+# daemon_pipe = "\\\\.\\pipe\\vima-host-<USERNAME>"
+# bench_auto_exit_ms = 1500
+# runtime_lua_dir = "runtime-lua"
+```
+
+---
+
+## Lua SDK クイックリファレンス
+
+### ユーザーコマンド
+
+| コマンド | 説明 |
+| :--- | :--- |
+| `:VimaStrictMono [on\|off\|toggle]` | カレントウィンドウのグリッドに対して厳密等幅表示を切り替え |
+| `:VimaDetachWindow [winid]` | カレント（または指定 `winid`）ウィンドウを別 OS ウィンドウへ分離 |
+| `:VimaReattachWindow [winid]` | 分離したウィンドウを Neovim へ再統合 |
+| `:VimaBrowserOpen <url>` | 内蔵ブラウザで指定 URL を開く |
+
+### `require('vima.browser')` API
+
+```lua
+local browser = require("vima.browser")
+
+-- ライフサイクル
+local id, err = browser.open({
+  url = "https://example.org", -- または html = "<h1>Hello</h1>", base_url = "..."
+  mode = "window",             -- "window" | "pane" | "float"
+  -- winid = 1000, bounds = { row = 1, col = 1, width = 80, height = 24 },
+  -- allow_js = false, allow_web_message = false, allowed_origins = {},
+  -- on_event = function(ev) ... end,
+})
+browser.focus(id)
+browser.attach(id, { mode = "pane", winid = vim.api.nvim_get_current_win() })
+browser.detach(id)
+browser.close(id)
+
+-- コンテンツ操作
+browser.navigate(id, "https://neovim.io")
+browser.set_html(id, "<h1>Local</h1>", "https://example.local")
+browser.reload(id)
+browser.go_back(id)
+browser.go_forward(id)
+
+-- JS 連携・イベント購読
+browser.eval_js(id, "document.title", function(result, err) end)
+browser.post_message(id, { type = "ping" })
+local listener_id = browser.on(id, "*", function(ev) end)
+```
+
+イベントは `User` autocmd としても発火します: `VimaBrowserNavigationStarting`, `VimaBrowserNavigationCompleted`, `VimaBrowserUrlChanged`, `VimaBrowserTitleChanged`, `VimaBrowserWebMessage`, `VimaBrowserClosed`, `VimaBrowserFocusChanged`, `VimaBrowserError`。

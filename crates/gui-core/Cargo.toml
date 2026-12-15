@@ -1,0 +1,15 @@
+[package]
+name = "gui-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+gui-platform.workspace = true
+log.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true
