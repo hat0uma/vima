@@ -141,6 +141,17 @@ pub fn compute_row_layout(
         if whitespace_absorption {
             absorb_spaces(cells, &mut col_x, cell_w, x - max_width);
         }
+        // Blanks of a band that fills the row to the window edge (e.g.
+        // 'cursorline', which paints every trailing cell) are unused space:
+        // clipping them only shortens a band that stays visible. Requiring
+        // the default background here made the cursor line always fall back
+        // to mono. A coloured tail that would vanish entirely still blocks.
+        let first_clipped = col_x[1..].partition_point(|&x| x <= max_width + 1e-3);
+        let fill_hl = cells.last().map(|c| c.hl_id);
+        let band_visible = first_clipped
+            .checked_sub(1)
+            .and_then(|i| cells.get(i))
+            .is_some_and(|c| Some(c.hl_id) == fill_hl && c.text == " ");
         for (i, cell) in cells.iter().enumerate().rev() {
             if col_x[i + 1] <= max_width + 1e-3 {
                 break;
@@ -148,7 +159,8 @@ pub fn compute_row_layout(
             // The right half is content too, even though its encoded text is empty.
             if cell.is_wide_continuation
                 || (!cell.text.is_empty() && cell.text != " ")
-                || !hl_table.is_default_bg(cell.hl_id)
+                || (!hl_table.is_default_bg(cell.hl_id)
+                    && !(band_visible && Some(cell.hl_id) == fill_hl))
                 || cursor_col == Some(i)
                 || selection_cols
                     .as_ref()
@@ -338,12 +350,29 @@ mod tests {
 
     #[test]
     fn only_unused_blanks_may_clip() {
-        let mut cells = row(&["①", "B", " "]);
+        let cells = row(&["①", "B", " "]);
         assert!(layout(&cells, None, None, false).is_elastic);
         assert!(!layout(&cells, Some(2), None, false).is_elastic);
         assert!(!layout(&cells, None, Some(2..3), false).is_elastic);
-        cells[2].hl_id = 1;
+        // A coloured blank inside the clipped tail that is not the row's fill
+        // (e.g. a 'colorcolumn' cell) must not be hidden.
+        let mut cells = row(&["①", "①", "B", " ", " "]);
+        cells[3].hl_id = 1;
         assert!(!layout(&cells, None, None, false).is_elastic);
+    }
+
+    #[test]
+    fn cursorline_fill_may_clip() {
+        // 'cursorline' paints every trailing blank: the cursor row must stay elastic.
+        let mut cells = row(&["①", "B", " ", " "]);
+        for c in &mut cells[2..] {
+            c.hl_id = 1;
+        }
+        cells[0].hl_id = 1;
+        cells[1].hl_id = 1;
+        let l = layout(&cells, Some(0), None, false);
+        assert!(l.is_elastic);
+        assert_eq!(&l.col_x[..3], &[0., 16., 26.]);
     }
 
     #[test]
