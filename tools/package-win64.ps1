@@ -5,7 +5,7 @@ param(
     [string]$License = 'target/nvim-ci/LICENSE.txt'
 )
 $ErrorActionPreference = 'Stop'
-$work = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "vima package $([guid]::NewGuid())")
+$work = New-Item -ItemType Directory -Path (Join-Path ($env:RUNNER_TEMP ?? $env:TEMP) "vima package $([guid]::NewGuid())")
 try {
     $stage = New-Item -ItemType Directory -Path "$work/stage"
     foreach ($dir in 'bin', 'lib', 'share') {

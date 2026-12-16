@@ -602,6 +602,7 @@ mod tests {
     #[test]
     fn only_bypass_shims_with_a_valid_target_and_no_arguments() {
         use std::fs;
+        use std::path::PathBuf;
         let dir = std::env::temp_dir().join(format!("vima-shim-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let exe = dir.join("nvim.exe");
@@ -612,9 +613,18 @@ mod tests {
         fs::write(&shim, &path).unwrap();
         assert_eq!(resolve_windows_shim(exe.as_os_str()), exe);
         fs::write(&target, []).unwrap();
-        assert_eq!(resolve_windows_shim(exe.as_os_str()), target);
+        // TEMP may use an 8.3 name while shim resolution expands it.
+        let check_target = |input: &Path| {
+            let resolved = PathBuf::from(resolve_windows_shim(input.as_os_str()));
+            assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+            assert_eq!(
+                resolved.canonicalize().unwrap(),
+                target.canonicalize().unwrap()
+            );
+        };
+        check_target(&exe);
         fs::write(&shim, format!("{path}args = \"\"\n")).unwrap();
-        assert_eq!(resolve_windows_shim(dir.join("nvim").as_os_str()), target);
+        check_target(&dir.join("nvim"));
         fs::write(&shim, format!("{path}args = \"--clean\"\n")).unwrap();
         assert_eq!(resolve_windows_shim(exe.as_os_str()), exe);
         fs::remove_dir_all(dir).unwrap();
@@ -775,12 +785,15 @@ mod tests {
             priority::NORMAL_PRIORITY_CLASS
         );
 
-        // A relay process (WSL, SSH) is never boosted.
+        // A relay should behave like an ordinary child. CI runners may
+        // pass a below-normal priority class to unboosted children.
+        use std::os::windows::io::AsRawHandle;
+        let mut control = idle_child().stdin(Stdio::piped()).spawn().unwrap();
+        let inherited = priority::priority_class(control.as_raw_handle());
+        control.wait().unwrap();
+        assert_ne!(inherited, 0);
         let relay = spawn(idle_child(), local(false), false).unwrap();
-        assert_eq!(
-            priority::priority_class(child_handle(&relay)),
-            priority::NORMAL_PRIORITY_CLASS
-        );
+        assert_eq!(priority::priority_class(child_handle(&relay)), inherited);
         assert!(!relay.restore_normal_priority());
     }
 
