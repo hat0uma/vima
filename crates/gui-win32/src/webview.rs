@@ -102,6 +102,7 @@ impl Shared {
 struct Tokens {
     navigation_starting: i64,
     navigation_completed: i64,
+    new_window_requested: i64,
     source_changed: i64,
     history_changed: i64,
     title_changed: i64,
@@ -124,6 +125,7 @@ impl Live {
             let w = &self.webview;
             let _ = w.remove_NavigationStarting(t.navigation_starting);
             let _ = w.remove_NavigationCompleted(t.navigation_completed);
+            let _ = w.remove_NewWindowRequested(t.new_window_requested);
             let _ = w.remove_SourceChanged(t.source_changed);
             let _ = w.remove_HistoryChanged(t.history_changed);
             let _ = w.remove_DocumentTitleChanged(t.title_changed);
@@ -603,11 +605,6 @@ impl WebView2Host {
                 _ => {
                     let title = options.title.as_deref().unwrap_or("vima browser");
                     let (hwnd, target) = create_standalone(&shared, title, &dcomp)?;
-                    if hidden {
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        }
-                    }
                     Placement::Standalone { hwnd, target }
                 }
             };
@@ -645,7 +642,14 @@ impl WebView2Host {
             self.browsers.insert(id, browser);
             return self.fail_init(id, &message(&e));
         }
+        let show_standalone = (!hidden).then(|| browser.placement.standalone()).flatten();
         self.browsers.insert(id, browser);
+        if let Some(hwnd) = show_standalone {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
         match self.env {
             Environment::Idle => self.ensure_environment(),
             Environment::Pending => {}
@@ -708,11 +712,12 @@ impl WebView2Host {
             let b = self.browsers.get_mut(&id).unwrap();
             if b.hidden {
                 b.hidden = false;
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
                 apply_bounds(b)?;
                 self.commit()?;
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
             }
             return Ok(());
         }
@@ -743,6 +748,12 @@ impl WebView2Host {
             unsafe {
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }
+        }
+        // Show and activate only after `move_to` reparents the WebView2
+        // controller, so WM_SETFOCUS's MoveFocus does not raise the old parent.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
         }
         Ok(())
     }
@@ -1479,6 +1490,15 @@ fn register(
                         }
                     }
                 }
+                let mut back = windows_core::BOOL::default();
+                let mut forward = windows_core::BOOL::default();
+                let has_history = if let Some(wv) = &webview {
+                    let _ = wv.CanGoBack(&mut back);
+                    let _ = wv.CanGoForward(&mut forward);
+                    true
+                } else {
+                    false
+                };
                 w(&mut |s| {
                     *s.last_url.borrow_mut() = url.clone();
                     s.emit(BrowserEventKind::NavigationCompleted {
@@ -1486,10 +1506,33 @@ fn register(
                         success,
                         status_code: status,
                     });
+                    if has_history {
+                        s.emit(BrowserEventKind::HistoryChanged {
+                            can_go_back: back.as_bool(),
+                            can_go_forward: forward.as_bool(),
+                        });
+                    }
                 });
                 Ok(())
             })),
             &mut t.navigation_completed,
+        )?;
+        webview.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |webview, args| {
+                let Some(a) = args else {
+                    return Ok(());
+                };
+                let uri = read_string(|u| a.Uri(u))?;
+                let lower = uri.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    a.SetHandled(true)?;
+                    if let Some(wv) = webview {
+                        let _ = wv.Navigate(&HSTRING::from(&uri));
+                    }
+                }
+                Ok(())
+            })),
+            &mut t.new_window_requested,
         )?;
         let url_changed = {
             let with = with.clone();
@@ -1867,7 +1910,6 @@ fn create_standalone(
             }
         };
         shared.standalone.set(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOW);
         Ok((hwnd, target))
     }
 }
