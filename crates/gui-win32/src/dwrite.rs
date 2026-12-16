@@ -476,25 +476,31 @@ mod tests {
                     .is_some()
             );
         }
-        // Cascadia Mono draws A and the box-drawing │ in one cell, Consolas
-        // (the first fallback with it) ①; ※ and あ come from BIZ UDGothic at a
-        // full em: two cells.
+        // The system fallback for Japanese varies with installed language packs.
+        // Only assert exact cell counts for a known font stack.
+        let known_stack = ["Cascadia Mono", "Consolas", "BIZ UDGothic"]
+            .iter()
+            .all(|name| fonts.family(name, FontStyle::default()).is_some());
         for (ch, cells) in [('A', 1), ('│', 1), ('①', 1), ('※', 2), ('あ', 2)] {
             let ratio = fonts.advance_in_cells(role, ch);
-            assert_eq!(glyph_cells(ratio), cells, "{ch}: {ratio}");
+            if known_stack || ch == 'A' || ch == '│' {
+                assert_eq!(glyph_cells(ratio), cells, "{ch}: {ratio}");
+            }
+            let mut advance = |s: &str| {
+                fonts
+                    .shape_cluster(role, FontStyle::default(), s, DpiScale::from_dpi(144))
+                    .unwrap()
+                    .total_advance
+            };
+            let at_144 = advance(&ch.to_string()) / advance("M");
+            assert!(
+                ratio > 0. && (ratio - at_144).abs() < 1e-3,
+                "{ch}: {ratio} vs {at_144}"
+            );
         }
         // The ratio is to the unsnapped primary cell (Cascadia Mono's M), the
         // same at every DPI.
         assert!((fonts.advance_in_cells(role, 'A') - 1.).abs() < 1e-4);
-        let dpi = DpiScale::from_dpi(144);
-        let mut advance = |s| {
-            fonts
-                .shape_cluster(role, FontStyle::default(), s, dpi)
-                .unwrap()
-                .total_advance
-        };
-        let at_144 = advance("あ") / advance("M");
-        assert!((fonts.advance_in_cells(role, 'あ') - at_144).abs() < 1e-3);
         let old = fonts.primary_cell_metrics(FontRole::Ui, DpiScale::DEFAULT);
         fonts.set_font_spec(
             role,
