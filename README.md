@@ -85,7 +85,7 @@ pwsh -File tools/bench_compare.ps1 -Base path\to\old\vima.exe -Head target/relea
 
 どちらも `bin\nvim.exe`、`lib`、`share`、`runtime-lua` を同梱しています。ローカル起動では `--nvim`、`[connection.local].nvim_bin`、同梱版、PATH の順で Neovim を選びます。
 
-[Vima Windows](.github/workflows/neovim.yml) は `main` への push、PR、手動実行で Vima と[パッチ版 Neovim](tools/neovim/terminal-width.patch) をビルドします。テストに加えて ZIP を展開し、同梱版 Neovim と Lua SDK で起動できたことを確認してから成果物を保存します。
+[Vima Windows](.github/workflows/neovim.yml) は通常 PR ではテスト（`test`）のみを実行し、リリース PR マージ時と手動実行時に Vima と[パッチ版 Neovim](tools/neovim/terminal-width.patch) のフルビルド・パッケージ作成・起動検証を行います。
 
 ローカルで配布物を作る場合は、x64 の MSVC 開発環境で PowerShell 7 から `./tools/package-win64.ps1` を実行します。続いて Inno Setup の `ISCC.exe` を PATH に追加し、`./tools/build-installer.ps1` を実行すると、同じ ZIP からインストーラーを生成します。
 
@@ -106,9 +106,9 @@ Windows 11 で開発者モードが有効なら、右クリック直後のメニ
 
 ### Release Please
 
-`main` のビルドに成功すると、[Release Please](release-please-config.json) が Conventional Commits を集計してリリース PR を作成・更新します。機能追加には `feat:`、修正には `fix:`、破壊的変更には `feat!:` などを使います。初回は `v0.1.0` です。
+`main` へ push されると、[Release Please](release-please-config.json) が Conventional Commits を集計してリリース PR を作成・更新します。機能追加には `feat:`、修正には `fix:`、破壊的変更には `feat!:` などを使います。初回は `v0.1.0` です。
 
-リリース PR で `CHANGELOG.md` とバージョンを確認し、マージします。マージ後のビルドが通るとタグと GitHub Release が作成され、そのコミットで検証した `vima-win64.zip` が添付されます。手動でタグを作成する必要はありません。
+リリース PR で `CHANGELOG.md` とバージョンを確認し、マージします。マージ後はドラフト状態の GitHub Release を作成したうえで `build` / `test` / パッケージ作成（ZIP・インストーラー）と起動検証を実行し、すべて通過してから成果物を添付してリリースを公開します。手動でタグを作成する必要はありません。
 
 既定の `GITHUB_TOKEN` を使う場合は、リポジトリの Settings → Actions → General → Workflow permissions で `Allow GitHub Actions to create and approve pull requests` を有効にします。ワークフローは PR を自動承認・自動マージしません。専用のトークンを使う場合は、Contents、Pull requests、Issues に書き込み権限を持つ `RELEASE_PLEASE_TOKEN` を Actions のシークレットに設定します。
 
