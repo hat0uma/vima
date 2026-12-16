@@ -18,6 +18,7 @@ WizardStyle=modern
 RestartApplications=no
 CloseApplications=no
 ChangesEnvironment=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
@@ -43,6 +44,29 @@ Source: "installer-path.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Vima"; Filename: "{app}\bin\vima.exe"; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\explorer\Vima.ico"
+
+[Registry]
+; Offer Vima as a handler without setting the default value of any extension.
+#define AppKey "Software\Classes\Applications\vima.exe"
+#define ProgKey "Software\Classes\Vima.Text"
+#define OpenCommand '""{app}\bin\vima.exe"" -- ""%1""'
+Root: HKCU; Subkey: "{#AppKey}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Vima"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#AppKey}\DefaultIcon"; ValueType: string; ValueData: """{app}\explorer\Vima.ico"",0"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#AppKey}\shell"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#AppKey}\shell\open"; Flags: uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#AppKey}\shell\open\command"; ValueType: string; ValueData: "{#OpenCommand}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "{#ProgKey}"; ValueType: string; ValueData: "Vima Text Document"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "{#ProgKey}\DefaultIcon"; ValueType: string; ValueData: """{app}\explorer\Vima.ico"",0"
+Root: HKCU; Subkey: "{#ProgKey}\shell\open\command"; ValueType: string; ValueData: "{#OpenCommand}"
+
+#define Types "txt md markdown rst log csv tsv json jsonc yaml yml toml xml ini cfg conf env lua vim rs c h cpp hpp cs go java py rb php js jsx ts tsx html css scss sql sh ps1 bat cmd"
+#sub RegisterType
+  #define Ext "." + Copy(Types, 1, Pos(" ", Types) - 1)
+  Root: HKCU; Subkey: "{#AppKey}\SupportedTypes"; ValueType: string; ValueName: "{#Ext}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+  Root: HKCU; Subkey: "Software\Classes\{#Ext}"; Flags: uninsdeletekeyifempty
+  Root: HKCU; Subkey: "Software\Classes\{#Ext}\OpenWithProgids"; ValueType: string; ValueName: "Vima.Text"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+#endsub
+#for {Types = Types + " "; Len(Types) > 0; Types = Copy(Types, Pos(" ", Types) + 1)} RegisterType
 
 [Code]
 procedure RunScript(ScriptName, ErrorMessage: String; Remove: Boolean);

@@ -84,6 +84,10 @@ pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
 
 ローカルで配布物を作る場合は、x64 の MSVC 開発環境で PowerShell 7 から `./tools/package-win64.ps1` を実行します。続いて Inno Setup の `ISCC.exe` を PATH に追加し、`./tools/build-installer.ps1` を実行すると、同じ ZIP からインストーラーを生成します。
 
+### 「プログラムから開く」で Vima を選ぶ
+
+インストーラー版では、`.txt`、`.md`、`.json`、`.lua`、`.rs` などのファイルを右クリックして「プログラムから開く」から Vima を選べます。候補に表示されないときは「別のアプリを選択」を開いてください。登録は現在のユーザーだけに適用され、既定のアプリは変わりません。開発者モードは不要です。
+
 ### エクスプローラーの「Vima で開く」
 
 ポータブル版では、展開先で PowerShell から `./context-menu.ps1` を実行します。現在のユーザーに登録され、既定のアプリは変わりません。
