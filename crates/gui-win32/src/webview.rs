@@ -926,6 +926,7 @@ impl WebView2Host {
             | Reload { id }
             | GoBack { id }
             | GoForward { id }
+            | SetZoom { id, .. }
             | EvalJs { id, .. }
             | PostMessage { id, .. }
             | Focus { id } => *id,
@@ -954,6 +955,7 @@ impl WebView2Host {
             return;
         };
         let webview = live.webview.clone();
+        let controller = live.controller.clone();
         let shared = b.shared.clone();
         let result = unsafe {
             match action {
@@ -973,6 +975,7 @@ impl WebView2Host {
                 Reload { .. } => webview.Reload(),
                 GoBack { .. } => webview.GoBack(),
                 GoForward { .. } => webview.GoForward(),
+                SetZoom { factor, .. } => controller.SetZoomFactor(factor),
                 EvalJs {
                     eval_req_id,
                     doc_gen,
@@ -1079,6 +1082,59 @@ impl WebView2Host {
         }
     }
 
+    fn blur_and_return_focus(&mut self) {
+        let Some(id) = self.focused else {
+            return;
+        };
+        let return_hwnd = self.browsers.get(&id).and_then(|b| match b.placement {
+            Placement::Embedded { hwnd, .. } => Some(hwnd),
+            Placement::Standalone { .. } => None,
+        });
+        self.set_focus(id, false);
+        if let Some(hwnd) = return_hwnd {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+
+    fn scroll(&self, id: BrowserId, dx: f32, dy: f32) {
+        let Some(b) = self.browsers.get(&id) else {
+            return;
+        };
+        if b.hidden || b.live.is_none() {
+            return;
+        }
+        let rect = match &b.placement {
+            Placement::Embedded { .. } => b.rect,
+            Placement::Standalone { hwnd, .. } => Some(client_rect(*hwnd)),
+        };
+        let Some(r) = rect.filter(|r| r.right > r.left && r.bottom > r.top) else {
+            return;
+        };
+        let cx = (r.right - r.left) as f32 / 2.;
+        let cy = (r.bottom - r.top) as f32 / 2.;
+        if dy != 0. {
+            // Positive dy scrolls down, which is negative Win32 wheel delta.
+            self.send_mouse(
+                id,
+                COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
+                wheel_data(-dy),
+                cx,
+                cy,
+            );
+        }
+        if dx != 0. {
+            self.send_mouse(
+                id,
+                COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL,
+                wheel_data(dx),
+                cx,
+                cy,
+            );
+        }
+    }
+
     fn send_mouse(
         &self,
         id: BrowserId,
@@ -1171,6 +1227,8 @@ impl BrowserHostBridge for WebView2Host {
                 self.update_bounds(id, bounds, windows)
             }
             BrowserHostAction::Focus { id } => self.focus(id),
+            BrowserHostAction::Blur => self.blur_and_return_focus(),
+            BrowserHostAction::Scroll { id, dx, dy } => self.scroll(id, dx, dy),
             content => self.content(content),
         }
     }
@@ -1454,8 +1512,23 @@ fn register(
             &SourceChangedEventHandler::create(Box::new(move |webview, _| changed(webview))),
             &mut t.source_changed,
         )?;
+        let w = with.clone();
         webview.add_HistoryChanged(
-            &HistoryChangedEventHandler::create(Box::new(move |webview, _| url_changed(webview))),
+            &HistoryChangedEventHandler::create(Box::new(move |webview, _| {
+                if let Some(wv) = &webview {
+                    let mut back = windows_core::BOOL::default();
+                    let mut forward = windows_core::BOOL::default();
+                    let _ = wv.CanGoBack(&mut back);
+                    let _ = wv.CanGoForward(&mut forward);
+                    w(&mut |s| {
+                        s.emit(BrowserEventKind::HistoryChanged {
+                            can_go_back: back.as_bool(),
+                            can_go_forward: forward.as_bool(),
+                        });
+                    });
+                }
+                url_changed(webview)
+            })),
             &mut t.history_changed,
         )?;
         let w = with.clone();

@@ -52,6 +52,10 @@ pub enum BrowserEventKind {
     FocusChanged {
         focused: bool,
     },
+    HistoryChanged {
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -54,6 +54,10 @@ pub struct BrowserInstanceState {
     pub current_url: String,
     pub current_origin: Option<String>,
     pub doc_gen: u64,
+    pub focused: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub zoom_factor: f64,
     pub is_local_html: bool,
     pub allow_js: bool,
     pub allow_web_message: bool,
@@ -79,6 +83,7 @@ pub enum BrowserHostAction {
     Focus {
         id: BrowserId,
     },
+    Blur,
     Attach {
         id: BrowserId,
         mode: BrowserMode,
@@ -108,6 +113,15 @@ pub enum BrowserHostAction {
     },
     GoForward {
         id: BrowserId,
+    },
+    Scroll {
+        id: BrowserId,
+        dx: f32,
+        dy: f32,
+    },
+    SetZoom {
+        id: BrowserId,
+        factor: f64,
     },
     EvalJs {
         id: BrowserId,
@@ -157,6 +171,7 @@ impl SequencedBrowserEvent {
                 BrowserEventKind::WebMessage { .. } => "web_message",
                 BrowserEventKind::Closed => "closed",
                 BrowserEventKind::FocusChanged { .. } => "focus_changed",
+                BrowserEventKind::HistoryChanged { .. } => "history_changed",
             },
         }
     }
@@ -200,6 +215,13 @@ impl SequencedBrowserEvent {
                 BrowserEventKind::Closed => {}
                 BrowserEventKind::FocusChanged { focused } => {
                     entries.push(("focused", (*focused).into()))
+                }
+                BrowserEventKind::HistoryChanged {
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    entries.push(("can_go_back", (*can_go_back).into()));
+                    entries.push(("can_go_forward", (*can_go_forward).into()));
                 }
             },
         }
@@ -575,6 +597,12 @@ impl BrowserManager {
         if op == "open" {
             return self.open(opts);
         }
+        if op == "blur" {
+            for instance in self.instances.values_mut() {
+                instance.focused = false;
+            }
+            return Ok((ok_response(None), vec![BrowserHostAction::Blur]));
+        }
         let id = id.ok_or("browser id is required")?;
         let instance = self.instances.get(&id).ok_or("unknown browser id")?;
         if instance.lifecycle == BrowserLifecycle::Closed {
@@ -637,6 +665,10 @@ impl BrowserManager {
                 current_url: String::new(),
                 current_origin: None,
                 doc_gen: 0,
+                focused: false,
+                can_go_back: false,
+                can_go_forward: false,
+                zoom_factor: 1.0,
                 is_local_html: false,
                 allow_js: options.allow_js,
                 allow_web_message: options.allow_web_message,
@@ -683,6 +715,23 @@ impl BrowserManager {
                 if payload.len() > MAX_WEB_MESSAGE_BYTES {
                     return Err("payload is too large".into());
                 }
+                Ok(())
+            }
+            "scroll" => {
+                let dx = number(&opts["dx"]).unwrap_or(0.0);
+                let dy = number(&opts["dy"]).unwrap_or(0.0);
+                if dx == 0.0 && dy == 0.0 {
+                    return Err("scroll requires non-zero dx or dy".into());
+                }
+                Ok(())
+            }
+            "set_zoom" => {
+                let factor = opts["factor"]
+                    .as_f64()
+                    .or_else(|| opts["factor"].as_i64().map(|i| i as f64))
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .ok_or("factor must be a positive number")?;
+                let _ = factor;
                 Ok(())
             }
             other => Err(format!("unknown browser op '{other}'")),
@@ -741,6 +790,7 @@ impl BrowserManager {
                 instance.previous_mode = Some(instance.mode);
                 instance.mode = BrowserMode::Hidden;
                 instance.bounds = None;
+                instance.focused = false;
                 instance.anchor_resolved = false;
                 BrowserHostAction::Hide { id }
             }
@@ -759,6 +809,21 @@ impl BrowserManager {
             "reload" => BrowserHostAction::Reload { id },
             "go_back" => BrowserHostAction::GoBack { id },
             "go_forward" => BrowserHostAction::GoForward { id },
+            "scroll" => BrowserHostAction::Scroll {
+                id,
+                dx: number(&opts["dx"]).unwrap_or(0.0),
+                dy: number(&opts["dy"]).unwrap_or(0.0),
+            },
+            "set_zoom" => {
+                let factor = opts["factor"]
+                    .as_f64()
+                    .or_else(|| opts["factor"].as_i64().map(|i| i as f64))
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .ok_or("factor must be a positive number")?
+                    .clamp(0.25, 5.0);
+                instance.zoom_factor = factor;
+                BrowserHostAction::SetZoom { id, factor }
+            }
             "eval_js" => {
                 if !is_js_allowed(instance, config) {
                     return Err("eval_js is not allowed for this page".into());
@@ -898,6 +963,13 @@ impl BrowserManager {
         if let BrowserEventKind::NavigationStarting { url } = &kind {
             self.on_navigation_starting(id, url);
         }
+        if let BrowserEventKind::FocusChanged { focused: true } = &kind {
+            for (&other_id, other) in &mut self.instances {
+                if other_id != id {
+                    other.focused = false;
+                }
+            }
+        }
         let instance = self.instances.get_mut(&id)?;
         match &kind {
             BrowserEventKind::NavigationStarting { .. } => {}
@@ -916,13 +988,23 @@ impl BrowserManager {
             }
             BrowserEventKind::Closed => {
                 instance.lifecycle = BrowserLifecycle::Closed;
+                instance.focused = false;
                 instance.pending_ops.clear();
                 if std::mem::replace(&mut instance.closed_emitted, true) {
                     return None;
                 }
             }
-            BrowserEventKind::NavigationCompleted { .. }
-            | BrowserEventKind::FocusChanged { .. } => {}
+            BrowserEventKind::FocusChanged { focused } => {
+                instance.focused = *focused;
+            }
+            BrowserEventKind::HistoryChanged {
+                can_go_back,
+                can_go_forward,
+            } => {
+                instance.can_go_back = *can_go_back;
+                instance.can_go_forward = *can_go_forward;
+            }
+            BrowserEventKind::NavigationCompleted { .. } => {}
         }
         if !self.is_linked(id) {
             return None;
@@ -1848,5 +1930,77 @@ mod tests {
             [BrowserHostAction::Detach { id }]
         );
         assert_eq!(m.instance(id).unwrap().mode, BrowserMode::Window);
+    }
+
+    #[test]
+    fn blur_scroll_zoom_and_history_state() {
+        let mut m = manager();
+        let a = open(&mut m, vec![]);
+        let b = open(&mut m, vec![]);
+        m.on_host_ready(a);
+        m.on_host_ready(b);
+
+        // Focus tracking switches cleanly between instances and clears on blur.
+        m.on_host_event(a, BrowserEventKind::FocusChanged { focused: true });
+        assert!(m.instance(a).unwrap().focused);
+        assert!(!m.instance(b).unwrap().focused);
+        m.on_host_event(b, BrowserEventKind::FocusChanged { focused: true });
+        assert!(!m.instance(a).unwrap().focused);
+        assert!(m.instance(b).unwrap().focused);
+        let (res, actions) = m.handle_lua_command(1, "blur", None, &Value::Nil);
+        assert_eq!(res["ok"], Value::from(true));
+        assert_eq!(actions, [BrowserHostAction::Blur]);
+        assert!(!m.instance(b).unwrap().focused);
+
+        // Scroll validates non-zero delta and forwards dx/dy.
+        assert!(err(&mut m, "scroll", Some(a), vec![]).contains("non-zero"));
+        assert_eq!(
+            ok(
+                &mut m,
+                "scroll",
+                a,
+                vec![("dx", 1.5.into()), ("dy", (-3.0).into())]
+            ),
+            [BrowserHostAction::Scroll {
+                id: a,
+                dx: 1.5,
+                dy: -3.0,
+            }]
+        );
+
+        // SetZoom validates positive factor and clamps to [0.25, 5.0].
+        assert!(
+            err(&mut m, "set_zoom", Some(a), vec![("factor", 0.0.into())]).contains("positive")
+        );
+        assert_eq!(
+            ok(&mut m, "set_zoom", a, vec![("factor", 10.0.into())]),
+            [BrowserHostAction::SetZoom { id: a, factor: 5.0 }]
+        );
+        assert_eq!(m.instance(a).unwrap().zoom_factor, 5.0);
+        assert_eq!(
+            ok(&mut m, "set_zoom", a, vec![("factor", 0.1.into())]),
+            [BrowserHostAction::SetZoom {
+                id: a,
+                factor: 0.25
+            }]
+        );
+        assert_eq!(m.instance(a).unwrap().zoom_factor, 0.25);
+
+        // HistoryChanged updates instance state and serializes for Lua.
+        let ev = m
+            .on_host_event(
+                a,
+                BrowserEventKind::HistoryChanged {
+                    can_go_back: true,
+                    can_go_forward: false,
+                },
+            )
+            .unwrap();
+        assert!(m.instance(a).unwrap().can_go_back);
+        assert!(!m.instance(a).unwrap().can_go_forward);
+        let payload = ev.to_lua_payload();
+        assert_eq!(payload["event"], Value::from("history_changed"));
+        assert_eq!(payload["can_go_back"], Value::from(true));
+        assert_eq!(payload["can_go_forward"], Value::from(false));
     }
 }

@@ -107,6 +107,8 @@ pub struct Frame<'a> {
     pub view: View,
     pub preedit: &'a PreeditState,
     pub banner: Option<&'a StatusBanner>,
+    /// Core-pixel rect of the focused embedded browser in `view.id`, if any.
+    pub focused_browser: Option<RectF>,
 }
 impl Frame<'_> {
     fn surfaces(&self, overlay: bool) -> impl Iterator<Item = &GridSurface> {
@@ -128,7 +130,8 @@ impl Frame<'_> {
         self.preedit.active && self.preedit.target_window == self.view.id
     }
     pub fn needs_overlay(&self) -> bool {
-        self.surfaces(true).next().is_some()
+        self.focused_browser.is_some()
+            || self.surfaces(true).next().is_some()
             || self.has_popup()
             || self.has_preedit()
             || self.banner.is_some()
@@ -687,7 +690,31 @@ impl Renderer {
         }
         Ok(())
     }
+    fn browser_focus_border(&mut self, view: View, core_rect: RectF) -> Result<()> {
+        let r = view.transform(core_rect);
+        if r.width <= 0. || r.height <= 0. {
+            return Ok(());
+        }
+        let stroke = (2. * view.cell.dpi.scale_factor()).round().max(2.);
+        let half = stroke / 2.;
+        let inset = RectF {
+            x: r.x + half,
+            y: r.y + half,
+            width: (r.width - stroke).max(1.),
+            height: (r.height - stroke).max(1.),
+        };
+        let accent = Color::from_rgb_u32(0x56_94_9f);
+        let b = Self::brush(&self.dc, &mut self.brushes, accent)?;
+        unsafe {
+            self.dc.DrawRectangle(&bounds(inset), b, stroke, None);
+        }
+        Ok(())
+    }
+
     fn paint_overlay(&mut self, f: &Frame, info: &mut OverlayInfo) -> Result<()> {
+        if let Some(browser_rect) = f.focused_browser {
+            self.browser_focus_border(f.view, browser_rect)?;
+        }
         for s in f.surfaces(true) {
             self.grid(f, s)?;
         }
