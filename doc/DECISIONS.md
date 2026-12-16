@@ -47,7 +47,7 @@
 
 - **検証済みターゲット版**: `NVIM v0.13.0-dev-2206+gffbd283ed5`（API level 15）
   - FR-5（`:restart`、API level 14 以降の `restart` UI イベント、API level 15 以降の `nvim_chan_set`、Windows 名前付きパイプ `//./pipe/nvim.<pid>.0`）の完全動作を検証済み。
-- **端末幅分離パッチ版**: 同じ版に `:terminal` バッファを `setcellwidths()`・`ambiwidth` の対象外にするパッチを当てたフォーク（`vima` ブランチ、`NVIM v0.13.0-dev-2206+gffbd283ed-dirty`）。`has('term_ignore_cellwidths')` が 1 を返すことで検出し、自動セル幅（5.3 節）はこの版でのみ適用する。
+- **端末幅分離パッチ版**: [CI](../.github/workflows/neovim.yml) で上流コミットを固定し、`:terminal` バッファを `setcellwidths()`・`ambiwidth` の対象外にする[パッチ](../tools/neovim/terminal-width.patch)を適用する。分割表示では描画対象と現在のバッファが異なるため、文字幅の計算には対象バッファを渡す。`has('term_ignore_cellwidths')` が 1 を返すことで検出し、自動セル幅（5.3 節）はこの版でのみ適用する。
 - **旧版との互換境界**:
   - Neovim 0.11+ のうち `:restart` や `nvim_chan_set` を持たない版では、GUI 側で `:restart` コマンドの上書きや独自の強制再起動代替を行わない（FR-5 準拠）。
   - `has('term_ignore_cellwidths')` が 0 の Neovim（標準版、WSL・SSH 先を含む）にはセル幅を一切設定しない。代替の幅調整は行わない。

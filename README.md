@@ -69,6 +69,14 @@ nvim -l tools/gen_ambiguous_widths.lua EastAsianWidth.txt crates/gui-core/src/ce
 pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
 ```
 
+### パッチ版 Neovim（Windows x64）
+
+GitHub Actions の [Patched Neovim](.github/workflows/neovim.yml) を手動実行するか、ワークフローまたは `tools/neovim/` を変更して push・PR を行うと、固定した上流コミットに [端末幅のパッチ](tools/neovim/terminal-width.patch) を適用してビルドします。端末の回帰テストと Vima のグリッド結合テストに合格すると、成果物 `nvim-vima-win64` をダウンロードできます。
+
+ZIP は `bin`、`lib`、`share` をまとめて展開し、`vima.exe --nvim C:\path\to\nvim-vima-win64\bin\nvim.exe` で使います。常用する場合は設定の `[connection.local]` で `nvim_bin` に同じ実行ファイルを指定します。
+
+上流を更新するときはワークフローの `neovim/neovim` の `ref` を新しいコミット SHA に変更します。適用に失敗した場合は、その SHA のクリーンな作業ツリーで差分を調整し、`git -c diff.suppressBlankEmpty=true diff HEAD --output=terminal-width.patch -- src/nvim` でパッチを再生成します。回帰テストは [terminal_width_spec.lua](tools/neovim/terminal_width_spec.lua) で管理します。
+
 ---
 
 ## 使い方

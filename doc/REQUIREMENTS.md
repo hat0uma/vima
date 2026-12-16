@@ -2,7 +2,7 @@
 
 - **作成日**: 2026-12-15
 - **対象環境**: Windows デスクトップ（最優先・ネイティブ最適化）※将来的な他 OS 対応を見据えた層分離を行う
-- **前提 Neovim 環境**: `:terminal` バッファを `setcellwidths()`・`ambiwidth` の対象外にするパッチ版 Neovim（フォークの `vima` ブランチ、`has('term_ignore_cellwidths')` が 1）。`ambiwidth = "single"`。標準 Neovim でも自動セル幅以外は同等に動作する
+- **前提 Neovim 環境**: `:terminal` バッファを `setcellwidths()`・`ambiwidth` の対象外にする[パッチ版 Neovim](../.github/workflows/neovim.yml)（`has('term_ignore_cellwidths')` が 1）。`ambiwidth = "single"`。標準 Neovim でも自動セル幅以外は同等に動作する
 
 ## 1. プロジェクト概要と基本方針
 

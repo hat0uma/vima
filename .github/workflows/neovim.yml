@@ -1,0 +1,77 @@
+name: Patched Neovim
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/neovim.yml
+      - tools/neovim/**
+  pull_request:
+    paths:
+      - .github/workflows/neovim.yml
+      - tools/neovim/**
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v6
+        with:
+          repository: neovim/neovim
+          ref: ffbd283ed50a733f1180eafa249f66387f8ddab8
+          path: target/nvim-ci
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Apply terminal width patch
+        working-directory: target/nvim-ci
+        run: git apply --index --whitespace=error ../../tools/neovim/terminal-width.patch
+
+      - name: Set up MSVC x64
+        working-directory: target/nvim-ci
+        run: ./.github/scripts/env.ps1
+
+      - name: Build bundled dependencies
+        working-directory: target/nvim-ci
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S cmake.deps -B .deps -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build .deps
+
+      - name: Build and install Neovim
+        working-directory: target/nvim-ci
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /utf-8"
+          cmake --build build
+          cmake --install build --prefix "$PWD/dist"
+
+      - name: Test terminal placement, wrapping and cursor motion
+        working-directory: target/nvim-ci
+        run: |
+          $env:TEST_FILE = 'test/functional/terminal/terminal_width_spec.lua'
+          Copy-Item ../../tools/neovim/terminal_width_spec.lua $env:TEST_FILE
+          cmake --build build --target functionaltest
+
+      - name: Check installed Neovim with Vima
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:VIMA_TEST_NVIM = (Resolve-Path target/nvim-ci/dist/bin/nvim.exe).Path
+          & $env:VIMA_TEST_NVIM --clean --headless -c "if !has('term_ignore_cellwidths') | cquit | endif" -c 'qa!'
+          cargo test --locked -p gui-core --test grid_live_integration
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nvim-vima-win64
+          if-no-files-found: error
+          path: |
+            target/nvim-ci/dist/
+            !target/nvim-ci/dist/**/*.pdb

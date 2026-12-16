@@ -1,0 +1,415 @@
+diff --git a/src/nvim/cursor.c b/src/nvim/cursor.c
+index 7ba5f9d91..67f5702c3 100644
+--- a/src/nvim/cursor.c
++++ b/src/nvim/cursor.c
+@@ -147,7 +147,7 @@ static int coladvance2(win_T *wp, pos_T *pos, bool addspaces, bool finetune, col
+     StrCharInfo ci = utf_ptr2StrCharInfo(line);
+     col = 0;
+     while (col <= wcol && *ci.ptr != NUL) {
+-      ClusterInfo cli = utf_ClusterInfo(ci);
++      ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+       CharSize cs = win_charsize(cstype, col, ci.ptr, ci.chr.value, &csarg, cli.cells);
+       csize = cs.width;
+       head = cs.head;
+diff --git a/src/nvim/drawline.c b/src/nvim/drawline.c
+index 2f8d3e14e..6d8c05edc 100644
+--- a/src/nvim/drawline.c
++++ b/src/nvim/drawline.c
+@@ -1147,7 +1147,7 @@ static const char *win_line_skip_columns(win_T *wp, winlinevars_T *wlv, char **l
+   int vcol = wlv->vcol;  // Includes hidden cells (see CharsizeArg.extconceal_off).
+   StrCharInfo ci = utf_ptr2StrCharInfo(ptr);
+   while (vcol - csarg.extconceal_off < start_vcol) {
+-    ClusterInfo cli = utf_ClusterInfo(ci);
++    ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+     cs = win_charsize(cstype, vcol, ci.ptr, ci.chr.value, &csarg, cli.cells);
+     vcol += cs.width;
+     prev_ptr = ci.ptr;
+@@ -1960,7 +1960,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
+         // but don't check inside p_extra here.
+         if (wlv.vcol == wlv.fromcol
+             || (wlv.vcol + 1 == wlv.fromcol
+-                && (wlv.n_extra == 0 && utf_ptr2cells(ptr) > 1))) {
++                && (wlv.n_extra == 0 && buf_utf_ptr2cells(buf, ptr) > 1))) {
+           area_active = true;
+         } else if (area_active && (wlv.vcol == wlv.tocol)) {
+           area_active = false;
+@@ -2001,7 +2001,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
+       // handle Visual or match highlighting in this line
+       if (wlv.vcol == wlv.fromcol
+           || (wlv.vcol + 1 == wlv.fromcol
+-              && ((wlv.n_extra == 0 && utf_ptr2cells(ptr) > 1)
++              && ((wlv.n_extra == 0 && buf_utf_ptr2cells(buf, ptr) > 1)
+                   || (wlv.n_extra > 0 && wlv.p_extra != NULL
+                       && utf_ptr2cells(wlv.p_extra) > 1)))) {
+         *area_attr_p = vi_attr;                     // start highlighting
+@@ -2240,7 +2240,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
+       // TODO(bfredl): refactor roadpost. it would be cool if the main
+       // loop used "ci.ptr" insted of "ptr" but this function is a mess
+       StrCharInfo ci = utf_ptr2StrCharInfo(ptr);
+-      ClusterInfo cli = utf_ClusterInfo(ci);
++      ClusterInfo cli = buf_cluster_info(buf, ci);
+       int mb_l = (int)(cli.next.ptr - ci.ptr);  // byte length of full grapheme
+       const int mb_c = ci.chr.value;  // valid first codepoint or -1 for invalid byte
+       bool unprintable_ascii = false;
+@@ -2294,7 +2294,8 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
+       schar_T const disp_char = !extconceal ? mb_schar
+                                             : conceal_reflow ? extconceal_char
+                                                              : decor_conceal_char(wp, &decor_state);
+-      if (wlv.col >= view_width - 1 && disp_char != NUL && schar_cells(disp_char) == 2) {
++      if (wlv.col >= view_width - 1 && disp_char != NUL
++          && (buf->terminal && !extconceal ? mb_schar_width : schar_cells(disp_char)) == 2) {
+         if (extconceal && mb_c == TAB) {
+           conceal_tab_vcol = wlv.vcol;
+         }
+@@ -2481,7 +2482,7 @@ int win_line(win_T *wp, linenr_T lnum, int startrow, int endrow, int col_rows, b
+               cstype = kCharsizeRegular;
+             }
+             StrCharInfo const lbr_ci = utf_ptr2StrCharInfo(p);
+-            ClusterInfo const lbr_cli = utf_ClusterInfo(lbr_ci);
++            ClusterInfo const lbr_cli = buf_cluster_info(buf, lbr_ci);
+             CharSize const lbr_size = win_charsize(cstype, wlv.vcol + csarg.extconceal_off, p,
+                                                    lbr_ci.chr.value, &csarg, lbr_cli.cells);
+             if (lbr_size.linebreak) {
+diff --git a/src/nvim/drawscreen.c b/src/nvim/drawscreen.c
+index 020c22acc..e3d6134fe 100644
+--- a/src/nvim/drawscreen.c
++++ b/src/nvim/drawscreen.c
+@@ -835,7 +835,7 @@ void setcursor_mayforce(win_T *wp, bool force)
+       // With 'rightleft' set and the cursor on a double-wide character,
+       // position it on the leftmost column.
+       char *cursor = ml_get_buf(wp->w_buffer, wp->w_cursor.lnum) + wp->w_cursor.col;
+-      col = wp->w_view_width - wp->w_wcol - ((utf_ptr2cells(cursor) == 2
++      col = wp->w_view_width - wp->w_wcol - ((buf_utf_ptr2cells(wp->w_buffer, cursor) == 2
+                                               && vim_isprintc(utf_ptr2char(cursor))) ? 2 : 1);
+     }
+
+diff --git a/src/nvim/eval/funcs.c b/src/nvim/eval/funcs.c
+index 680e56b8c..c8e572545 100644
+--- a/src/nvim/eval/funcs.c
++++ b/src/nvim/eval/funcs.c
+@@ -2558,6 +2558,7 @@ static void f_has(typval_T *argvars, typval_T *rettv, EvalFuncData fptr)
+ #endif
+     "tablineat",
+     "tag_binary",
++    "term_ignore_cellwidths",
+     "termguicolors",
+ #ifdef HAVE_UNIBILIUM
+     "terminfo",
+diff --git a/src/nvim/mark.c b/src/nvim/mark.c
+index d7641e31e..597db90e7 100644
+--- a/src/nvim/mark.c
++++ b/src/nvim/mark.c
+@@ -1817,7 +1817,7 @@ void mark_mb_adjustpos(buf_T *buf, pos_T *lp)
+     if (lp->coladd == 1
+         && p[lp->col] != TAB
+         && vim_isprintc(utf_ptr2char(p + lp->col))
+-        && ptr2cells(p + lp->col) > 1) {
++        && buf_ptr2cells(buf, p + lp->col) > 1) {
+       lp->coladd = 0;
+     }
+   }
+diff --git a/src/nvim/mbyte.c b/src/nvim/mbyte.c
+index 876ac5a4f..3b55e8ae8 100644
+--- a/src/nvim/mbyte.c
++++ b/src/nvim/mbyte.c
+@@ -452,6 +452,14 @@ static bool prop_is_emojilike(const utf8proc_property_t *prop)
+ /// class 'A'(mbiguous).
+ int utf_char2cells(int c)
+   FUNC_ATTR_PURE
++{
++  return utf_char2cells_impl(c, false);
++}
++
++/// Terminal programs position their cursor independently of Nvim's editor
++/// settings. Use the default widths for both the emulator and its buffer.
++int utf_char2cells_impl(int c, bool terminal)
++  FUNC_ATTR_PURE
+ {
+   if (c < 0x80) {
+     return 1;
+@@ -463,7 +471,7 @@ int utf_char2cells(int c)
+     return c > 0xFF ? 6 : 4;
+   }
+
+-  int n = cw_value(c);
++  const int n = terminal ? 0 : cw_value(c);
+   if (n != 0) {
+     return n;
+   }
+@@ -473,7 +481,7 @@ int utf_char2cells(int c)
+   if (prop->charwidth == 2) {
+     return 2;
+   }
+-  if (*p_ambw == 'd' && prop->ambiguous_width) {
++  if (!terminal && *p_ambw == 'd' && prop->ambiguous_width) {
+     return 2;
+   }
+
+@@ -1790,9 +1798,8 @@ int utf_head_off(const char *base_in, const char *p_in)
+   return 0;
+ }
+
+-ClusterInfo utf_ClusterInfo_impl(StrCharInfo base, int *max_len)
++ClusterInfo utf_ClusterInfo_impl(StrCharInfo base, int *max_len, int cells)
+ {
+-  int cells = basechar_cells_impl(base.chr);
+   int first_compose = utf_iscomposing_first(base.chr.value);
+
+   int32_t prev_code = base.chr.value;
+@@ -2209,7 +2216,7 @@ void mb_check_adjust_col(void *win_)
+     // double-wide character.
+     if (win->w_cursor.coladd == 1 && p[win->w_cursor.col] != TAB
+         && vim_isprintc(utf_ptr2char(p + win->w_cursor.col))
+-        && ptr2cells(p + win->w_cursor.col) > 1) {
++        && buf_ptr2cells(win->w_buffer, p + win->w_cursor.col) > 1) {
+       win->w_cursor.coladd = 0;
+     }
+   }
+diff --git a/src/nvim/mbyte.h b/src/nvim/mbyte.h
+index fb399c043..9d57459af 100644
+--- a/src/nvim/mbyte.h
++++ b/src/nvim/mbyte.h
+@@ -8,6 +8,7 @@
+ #include <uv.h>  // IWYU pragma: keep
+
+ #include "nvim/ascii_defs.h"
++#include "nvim/buffer_defs.h"
+ #include "nvim/cmdexpand_defs.h"  // IWYU pragma: keep
+ #include "nvim/eval/typval_defs.h"  // IWYU pragma: keep
+ #include "nvim/macros_defs.h"
+@@ -128,9 +129,12 @@ static inline StrCharInfo utf_ptr2StrCharInfo_len(const char *ptr, int size)
+
+ // only c.value is used here but it is a hint that it is the return value of ptr2CharInfo
+ // that is expected
+-static inline int basechar_cells_impl(CharInfo c)
++static inline int basechar_cells_impl(CharInfo c, bool terminal)
+ {
+-  return c.value < 0 ? 4 : (c.value < 0x80 ? ascii2cells(c.value) : utf_char2cells(c.value));
++  if (c.value < 0) {
++    return kInvalidByteCells;
++  }
++  return c.value < 0x80 ? ascii2cells(c.value) : utf_char2cells_impl(c.value, terminal);
+ }
+
+ /// When "c" is the first char of a string, determine if it needs to be prefixed
+@@ -148,6 +152,14 @@ static inline bool utf_iscomposing_first(int c)
+ /// @param[in] cur  Information about the current character in the string.
+ static inline ClusterInfo utf_ClusterInfo(StrCharInfo cur)
+   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_ALWAYS_INLINE FUNC_ATTR_PURE
++{
++  return buf_cluster_info(NULL, cur);
++}
++
++/// Measure text in the buffer being displayed, which may differ from curbuf.
++/// A NULL buffer selects editor widths for UI text and other strings.
++static inline ClusterInfo buf_cluster_info(const buf_T *buf, StrCharInfo cur)
++  FUNC_ATTR_ALWAYS_INLINE FUNC_ATTR_PURE
+ {
+   // most of the time time caller should already have checked for NUL, so
+   // this will be inlined to nothing. But always be NUL safe.
+@@ -159,6 +171,7 @@ static inline ClusterInfo utf_ClusterInfo(StrCharInfo cur)
+     };
+   }
+
++  const int cells = basechar_cells_impl(cur.chr, buf != NULL && buf->terminal != NULL);
+   uint8_t *next = (uint8_t *)(cur.ptr + cur.chr.len);
+   // handle ASCII case inline
+   if (EXPECT(*next < 0x80U, true)) {
+@@ -167,17 +180,35 @@ static inline ClusterInfo utf_ClusterInfo(StrCharInfo cur)
+         .ptr = (char *)next,
+         .chr = (CharInfo){ .value = *next, .len = 1 },
+       },
+-      .cells = basechar_cells_impl(cur.chr),
++      .cells = cells,
+       .first_compose = utf_iscomposing_first(cur.chr.value),
+     };
+   }
+   int scratch = INT_MAX;
+-  return utf_ClusterInfo_impl(cur, &scratch);
++  return utf_ClusterInfo_impl(cur, &scratch, cells);
++}
++
++static inline int buf_ptr2cells(const buf_T *buf, const char *p)
++{
++  return buf_cluster_info(buf, utf_ptr2StrCharInfo(p)).cells;
++}
++
++static inline int buf_utf_ptr2cells(const buf_T *buf, const char *p)
++{
++  return (uint8_t)*p < 0x80 ? 1 : buf_ptr2cells(buf, p);
+ }
+
+ static inline ClusterInfo utf_ClusterInfo_len(StrCharInfo cur, int *size)
+   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_ALWAYS_INLINE
+ {
++  return utf_ClusterInfo_len_mode(cur, size, false);
++}
++
++/// The emulator measures bounded input before it becomes buffer text.
++static inline ClusterInfo utf_ClusterInfo_len_mode(StrCharInfo cur, int *size, bool terminal)
++  FUNC_ATTR_NONNULL_ALL FUNC_ATTR_ALWAYS_INLINE
++{
++  const int cells = basechar_cells_impl(cur.chr, terminal);
+   *size -= cur.chr.len;
+   uint8_t *nextptr = (uint8_t *)(cur.ptr + cur.chr.len);
+   int nextval = (*size == 0) ? -1 : *nextptr;
+@@ -189,12 +220,12 @@ static inline ClusterInfo utf_ClusterInfo_len(StrCharInfo cur, int *size)
+         .ptr = (const char *)nextptr,
+         .chr = (CharInfo){ .value = nextval, .len = 1 },
+       },
+-      .cells = basechar_cells_impl(cur.chr),
++      .cells = cells,
+       .first_compose = utf_iscomposing_first(cur.chr.value),
+     };
+   }
+
+-  return utf_ClusterInfo_impl(cur, size);
++  return utf_ClusterInfo_impl(cur, size, cells);
+ }
+
+ /// Return number of display cells occupied by ASCII byte "b".
+diff --git a/src/nvim/mouse.c b/src/nvim/mouse.c
+index 4392d642d..7f6929079 100644
+--- a/src/nvim/mouse.c
++++ b/src/nvim/mouse.c
+@@ -1903,7 +1903,7 @@ colnr_T vcol2col(win_T *wp, linenr_T lnum, colnr_T vcol, colnr_T *coladdp)
+   StrCharInfo ci = utf_ptr2StrCharInfo(line);
+   int cur_vcol = 0;
+   while (cur_vcol < vcol && *ci.ptr != NUL) {
+-    ClusterInfo cli = utf_ClusterInfo(ci);
++    ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+     int next_vcol = cur_vcol + win_charsize(cstype, cur_vcol, ci.ptr, ci.chr.value, &csarg,
+                                             cli.cells).width;
+     if (next_vcol > vcol) {
+diff --git a/src/nvim/normal.c b/src/nvim/normal.c
+index 731515e0e..cd98497a5 100644
+--- a/src/nvim/normal.c
++++ b/src/nvim/normal.c
+@@ -5382,7 +5382,7 @@ static void nv_g_dollar_cmd(cmdarg_T *cap)
+     coladvance(curwin, (colnr_T)i);
+
+     // if the character doesn't fit move one back
+-    if (curwin->w_cursor.col > 0 && utf_ptr2cells(get_cursor_pos_ptr()) > 1) {
++    if (curwin->w_cursor.col > 0 && buf_utf_ptr2cells(curbuf, get_cursor_pos_ptr()) > 1) {
+       colnr_T vcol;
+
+       getvvcol(curwin, &curwin->w_cursor, NULL, NULL, &vcol, 0);
+diff --git a/src/nvim/ops.c b/src/nvim/ops.c
+index 580c18f6b..46079d192 100644
+--- a/src/nvim/ops.c
++++ b/src/nvim/ops.c
+@@ -2167,7 +2167,7 @@ void block_prep(oparg_T *oap, struct block_def *bdp, linenr_T lnum, bool is_del)
+   StrCharInfo ci = utf_ptr2StrCharInfo(line);
+   int vcol = bdp->start_vcol;
+   while (vcol < oap->start_vcol && *ci.ptr != NUL) {
+-    ClusterInfo cli = utf_ClusterInfo(ci);
++    ClusterInfo cli = buf_cluster_info(curbuf, ci);
+     incr = win_charsize(cstype, vcol, ci.ptr, ci.chr.value, &csarg, cli.cells).width;
+     vcol += incr;
+     if (ascii_iswhite(ci.chr.value)) {
+@@ -2224,7 +2224,7 @@ void block_prep(oparg_T *oap, struct block_def *bdp, linenr_T lnum, bool is_del)
+       const char *prev_pend = pend;
+       while (vcol <= oap->end_vcol && *ci.ptr != NUL) {
+         prev_pend = ci.ptr;
+-        ClusterInfo cli = utf_ClusterInfo(ci);
++        ClusterInfo cli = buf_cluster_info(curbuf, ci);
+         incr = win_charsize(cstype, vcol, ci.ptr, ci.chr.value, &csarg, cli.cells).width;
+         vcol += incr;
+         ci = cli.next;
+diff --git a/src/nvim/plines.c b/src/nvim/plines.c
+index 94da1619b..5016e924d 100644
+--- a/src/nvim/plines.c
++++ b/src/nvim/plines.c
+@@ -54,7 +54,7 @@ int win_chartabsize(win_T *wp, const char *p, colnr_T col)
+   if (*p == TAB && (!wp->w_p_list || wp->w_p_lcs_chars.tab1)) {
+     return tabstop_padding(col, buf->b_p_ts, buf->b_p_vts_array);
+   }
+-  return ptr2cells(p);
++  return buf_ptr2cells(buf, p);
+ }
+
+ /// Like linetabsize_str(), but "s" starts at virtual column "startvcol".
+@@ -769,7 +769,7 @@ static int64_t extconceal_vcol_map(win_T *wp, linenr_T lnum, int64_t target, boo
+   int64_t to = 0;
+   StrCharInfo ci = utf_ptr2StrCharInfo(line);
+   while ((from < target || !to_disp) && *ci.ptr != NUL) {
+-    ClusterInfo const cli = utf_ClusterInfo(ci);
++    ClusterInfo const cli = buf_cluster_info(wp->w_buffer, ci);
+     CharSize const raw = charsize_regular(&rawarg, ci.ptr, (colnr_T)raw_vcol, ci.chr.value,
+                                           cli.cells);
+     CharSize const cs = charsize_regular(&csarg, ci.ptr, (colnr_T)vcol, ci.chr.value,
+@@ -843,7 +843,7 @@ int linesize_regular(CharsizeArg *const csarg, int vcol_arg, colnr_T const len)
+
+   StrCharInfo ci = utf_ptr2StrCharInfo(line);
+   while (ci.ptr - line < len && *ci.ptr != NUL) {
+-    ClusterInfo cli = utf_ClusterInfo(ci);
++    ClusterInfo cli = buf_cluster_info(csarg->win->w_buffer, ci);
+     CharSize cs = charsize_regular(csarg, ci.ptr, (colnr_T)raw_vcol, ci.chr.value, cli.cells);
+     vcol += cs.width - cs.hidden;
+     raw_vcol += cs.width;
+@@ -879,7 +879,7 @@ int linesize_fast(CharsizeArg const *const csarg, int vcol_arg, colnr_T const le
+
+   StrCharInfo ci = utf_ptr2StrCharInfo(line);
+   while (ci.ptr - line < len && *ci.ptr != NUL) {
+-    ClusterInfo cli = utf_ClusterInfo(ci);
++    ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+     vcol += charsize_fast_impl(wp, ci.ptr, use_tabstop, vcol_arg, ci.chr.value, cli.cells).width;
+     ci = cli.next;
+     if (vcol > MAXCOL) {
+@@ -954,7 +954,7 @@ void getvcol(win_T *wp, pos_T *pos, colnr_T *start, colnr_T *cursor, colnr_T *en
+         char_size = (CharSize){ .width = 1 };
+         break;
+       }
+-      ClusterInfo cli = utf_ClusterInfo(ci);
++      ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+       char_size = charsize_fast_impl(wp, ci.ptr, use_tabstop, vcol, ci.chr.value, cli.cells);
+       StrCharInfo const next = cli.next;
+       if (next.ptr - line > end_col) {
+@@ -965,7 +965,7 @@ void getvcol(win_T *wp, pos_T *pos, colnr_T *start, colnr_T *cursor, colnr_T *en
+     }
+   } else {
+     while (true) {
+-      ClusterInfo cli = utf_ClusterInfo(ci);
++      ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+       off = csarg.extconceal_off;
+       char_size = charsize_regular(&csarg, ci.ptr, vcol, ci.chr.value, cli.cells);
+       // make sure we don't go past the end of the line
+@@ -1063,7 +1063,7 @@ void getvvcol(win_T *wp, pos_T *pos, colnr_T *start, colnr_T *cursor, colnr_T *e
+     if (pos->col < ml_get_buf_len(wp->w_buffer, pos->lnum)) {
+       int c = utf_ptr2char(ptr + pos->col);
+       if ((c != TAB) && vim_isprintc(c)) {
+-        endadd = (colnr_T)(ptr2cells(ptr + pos->col) - 1);
++        endadd = (colnr_T)(buf_ptr2cells(wp->w_buffer, ptr + pos->col) - 1);
+         if (coladd > endadd) {
+           endadd = 0;  // past end of line
+         } else {
+@@ -1256,14 +1256,14 @@ int plines_win_col(win_T *wp, linenr_T lnum, long column)
+   if (cstype == kCharsizeFast) {
+     bool const use_tabstop = csarg.use_tabstop;
+     while (*ci.ptr != NUL && ci.ptr < line + column) {
+-      ClusterInfo cli = utf_ClusterInfo(ci);
++      ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+       vcol += charsize_fast_impl(wp, ci.ptr, use_tabstop, vcol, ci.chr.value, cli.cells).width;
+       ci = cli.next;
+     }
+     raw_vcol = vcol;
+   } else {
+     while (*ci.ptr != NUL && ci.ptr < line + column) {
+-      ClusterInfo cli = utf_ClusterInfo(ci);
++      ClusterInfo cli = buf_cluster_info(wp->w_buffer, ci);
+       CharSize const cs = charsize_regular(&csarg, ci.ptr, raw_vcol, ci.chr.value, cli.cells);
+       int const hidden = cs.hidden;
+       vcol += cs.width - hidden;
+diff --git a/src/nvim/vterm/state.c b/src/nvim/vterm/state.c
+index 2b252a2c1..d7bfc8af8 100644
+--- a/src/nvim/vterm/state.c
++++ b/src/nvim/vterm/state.c
+@@ -375,7 +375,7 @@ static int on_text(const char bytes[], size_t len, void *user)
+
+     int scratch = (int)grapheme_len;  // libvterm is staged for replacement, no refactor sorry //B
+     StrCharInfo ci = utf_ptr2StrCharInfo_len((char *)state->grapheme_buf, scratch);
+-    ClusterInfo cli = utf_ClusterInfo_len(ci, &scratch);
++    ClusterInfo cli = utf_ClusterInfo_len_mode(ci, &scratch, true);
+     int width = cli.cells;
+
+     if (state->at_phantom || state->pos.col + width > THISROWWIDTH(state)) {
