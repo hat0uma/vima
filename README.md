@@ -288,9 +288,11 @@ browser.reload(id)
 browser.go_back(id)
 browser.go_forward(id)
 
--- スクロール・ズーム（既定キーマップは提供しないので、必要に応じて自分でマップする）
+-- スクロール・リンクヒント・ズーム（既定キーマップは提供しないので、必要に応じて自分でマップする）
 browser.scroll(id, { dy = 3 })            -- dy > 0 下 / dy < 0 上、dx > 0 右 / dx < 0 左
 browser.scroll(id, { to = "top" })        -- ページ先頭へジャンプ（"bottom" で末尾）
+browser.hints(id)                         -- Vimium 風リンクヒント（Overlay Layer 描画・allow_js=false でも動作）
+browser.hints(id, { only_links = true, action = function(t) ... end }) -- カスタムアクション（別分割で開く / ヤンク等）
 browser.set_zoom(id, 1.5)                 -- 0.25〜5.0 にクランプ
 browser.zoom(id, 0.1)                     -- 現在値からの相対変更
 browser.reset_zoom(id)                    -- 1.0 に戻す
@@ -338,7 +340,30 @@ vim.api.nvim_create_autocmd("FileType", {
     map("h", function(id) browser.scroll(id, { dx = -2 }) end, "Scroll left")
     map("l", function(id) browser.scroll(id, { dx = 2 }) end, "Scroll right")
 
-    -- 履歴・リロード・URL 操作
+    -- 履歴・リロード・URL 操作・リンクヒント
+    map("f", browser.hints, "Link hints")
+    map("F", function(id)
+      browser.hints(id, {
+        only_links = true,
+        action = function(target)
+          if target.href then
+            browser.open({ url = target.href, layout = "vsplit" })
+          end
+        end,
+      })
+    end, "Open link hint in vsplit")
+    map("yf", function(id)
+      browser.hints(id, {
+        only_links = true,
+        action = function(target)
+          if target.href then
+            vim.fn.setreg("+", target.href)
+            vim.fn.setreg('"', target.href)
+            vim.notify("Yanked: " .. target.href)
+          end
+        end,
+      })
+    end, "Yank link hint URL")
     map("H", browser.go_back, "Browser back")
     map("L", browser.go_forward, "Browser forward")
     map("r", browser.reload, "Reload page")

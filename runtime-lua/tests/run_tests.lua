@@ -1297,6 +1297,186 @@ run_test("9. Browser focus/history state, blur, scroll & zoom APIs (FR-2)", func
   request_handler = nil
 end)
 
+--------------------------------------------------------------------------------
+-- Test 10: Vimium-style link hints label generation, filtering & activation
+--------------------------------------------------------------------------------
+run_test("10. Browser link hints labels, picker filtering, activation & custom actions", function()
+  local vima = require("vima")
+  local browser = require("vima.browser")
+
+  -- Prefix-free property across 1-char and 2-char label sets
+  for _, n in ipairs({ 1, 5, 26, 40, 100, 200 }) do
+    local labels = browser._generate_hint_labels(n)
+    assert_eq(#labels, n, "label count matches " .. n)
+    local seen = {}
+    for _, l in ipairs(labels) do
+      assert_true(not seen[l], "unique label " .. l)
+      seen[l] = true
+    end
+    for i = 1, #labels do
+      for j = 1, #labels do
+        if i ~= j then
+          assert_false(vim.startswith(labels[j], labels[i]), labels[i] .. " must not prefix " .. labels[j])
+        end
+      end
+    end
+  end
+  local small = browser._generate_hint_labels(4, "asdf")
+  assert_eq(table.concat(small, ","), "a,s,d,f", "custom single-char alphabet")
+  local two = browser._generate_hint_labels(6, "abc")
+  assert_eq(#two, 6, "6 prefix-free labels from 3-char alphabet")
+
+  local next_id = 500
+  request_handler = function(_chan, method, args)
+    if method == "vima_browser_cmd" then
+      local p = args[1]
+      if p.op == "open" then
+        next_id = next_id + 1
+        return { ok = true, id = next_id }
+      end
+      return { ok = true }
+    end
+    return nil
+  end
+
+  local gen = 50
+  vima._attach(105, gen, { browser_allowed = true })
+  vim.cmd("silent! only!")
+  vim.api.nvim_win_set_buf(0, vim.api.nvim_create_buf(true, false))
+
+  local bid = assert(browser.open({ url = "https://example.org", layout = "pane" }))
+  flush_scheduled()
+
+  -- Standalone browser rejects hints
+  local win_bid = assert(browser.open({ url = "https://example.org", mode = "window" }))
+  local ok_win, err_win = browser.hints(win_bid)
+  assert_false(ok_win, "hints rejected on standalone window browser")
+  assert_true(tostring(err_win):find("embedded", 1, true) ~= nil, "clear error message")
+
+  -- Mock vim.fn.getcharstr to simulate typing a 2-char hint label and activating a link vs input
+  local orig_getcharstr = vim.fn.getcharstr
+  local keys = {}
+  local key_idx = 0
+  vim.fn.getcharstr = function()
+    key_idx = key_idx + 1
+    return keys[key_idx] or "\27"
+  end
+
+  local items_json = vim.json.encode({
+    { i = 0, u = 0.1, v = 0.2, href = "https://example.org/a", tag = "a", editable = false, text = "Link A" },
+    { i = 1, u = 0.2, v = 0.3, href = vim.NIL, tag = "input", editable = true, text = "Search" },
+    { i = 2, u = 0.3, v = 0.4, href = "https://example.org/b", tag = "a", editable = false, text = "Link B" },
+  })
+
+  -- 1) Activate link: clears overlay, sends hints_activate, does NOT focus WebView
+  reset_rpc_log()
+  keys = { "a" }
+  key_idx = 0
+  assert_true(browser.hints(bid, { labels = "asd" }), "hints() starts collect")
+  local reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "hints_collect sent")
+  assert_eq(reqs[1].args[1].op, "hints_collect", "op == hints_collect")
+  local req_id = reqs[1].args[1].opts.req_id
+  reset_rpc_log()
+  assert_true(browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  }), "_on_hints_collected accepted")
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  local ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set,hints_activate", "overlay set, cleared, activated without focus")
+  assert_eq(#reqs[1].args[1].opts.badges, 3, "3 badges shown")
+  assert_eq(#reqs[2].args[1].opts.badges, 0, "overlay cleared")
+  assert_eq(reqs[3].args[1].opts.index, 0, "activated index 0")
+
+  -- 2) Activate editable input: also sends focus()
+  reset_rpc_log()
+  keys = { "s" }
+  key_idx = 0
+  assert_true(browser.hints(bid, { labels = "asd" }))
+  req_id = find_requests("vima_browser_cmd")[1].args[1].opts.req_id
+  reset_rpc_log()
+  browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  })
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set,hints_activate,focus", "editable input also focuses WebView")
+  assert_eq(reqs[3].args[1].opts.index, 1, "activated editable index 1")
+
+  -- 3) only_links + custom action: skips input, does NOT send hints_activate
+  reset_rpc_log()
+  keys = { "s" }
+  key_idx = 0
+  local custom_picked = nil
+  assert_true(browser.hints(bid, {
+    labels = "as",
+    only_links = true,
+    action = function(target)
+      custom_picked = target
+    end,
+  }))
+  req_id = find_requests("vima_browser_cmd")[1].args[1].opts.req_id
+  reset_rpc_log()
+  browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  })
+  flush_scheduled()
+  assert_true(custom_picked ~= nil, "custom action called")
+  assert_eq(custom_picked.href, "https://example.org/b", "only_links skipped input so 's' picked Link B")
+  reqs = find_requests("vima_browser_cmd")
+  ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set", "custom action only sets and clears overlay")
+
+  -- 4) Cancel with Esc clears overlay and sends no activate
+  reset_rpc_log()
+  keys = { "\27" }
+  key_idx = 0
+  assert_true(browser.hints(bid, { labels = "asd" }))
+  req_id = find_requests("vima_browser_cmd")[1].args[1].opts.req_id
+  reset_rpc_log()
+  browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  })
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set", "Esc clears overlay without activating")
+
+  vim.fn.getcharstr = orig_getcharstr
+  vim.cmd("silent! only!")
+  request_handler = nil
+end)
+
 -- Restore mocks
 vim.rpcnotify = orig_rpcnotify
 vim.rpcrequest = orig_rpcrequest

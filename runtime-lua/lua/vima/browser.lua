@@ -56,6 +56,23 @@
 ---@field dy? number Vertical scroll steps (`dy > 0` down, `dy < 0` up).
 ---@field to? "top" | "bottom" Jump directly to the top or bottom of the page (mutually exclusive with `dx`/`dy`).
 
+---@class vima.browser.HintTarget
+---@field i integer Zero-based target index in the host's collected list.
+---@field u number Normalized horizontal viewport position (`0.0` to `1.0`).
+---@field v number Normalized vertical viewport position (`0.0` to `1.0`).
+---@field href? string Resolved link URL if the element is (or is inside) an `<a href>`.
+---@field tag string Lowercase HTML tag name (e.g. `"a"`, `"button"`, `"input"`).
+---@field editable boolean True when activating focuses a text/editable input.
+---@field text string Short visible label/text of the element.
+---@field label string Assigned hint label (e.g. `"a"`, `"sa"`).
+
+---@class vima.browser.HintOpts
+---@field labels? string Alphabet used to generate prefix-free hint labels (default `"asdfghjklqwertyuiopzxcvbnm"`).
+---@field only_links? boolean Only show hints for elements with an `href` (default `false`).
+---@field focus_on_input? boolean Focus WebView automatically when activating an editable input (default `true`).
+---@field filter? fun(target: vima.browser.HintTarget): boolean Optional predicate to filter hint targets.
+---@field action? fun(target: vima.browser.HintTarget) Custom callback invoked with the chosen target instead of clicking it.
+
 ---@class vima.browser.Info
 ---@field id vima.browser.Id Browser instance id.
 ---@field mode vima.browser.Mode Current display mode.
@@ -104,6 +121,9 @@ local state = {
   caps = {},
   next_eval_req_id = 0,
   eval_callbacks = {},
+  next_hint_req_id = 0,
+  hint_callbacks = {},
+  hint_active = false,
   next_listener_id = 0,
   listeners = {},
   last_seq = 0,
@@ -123,6 +143,7 @@ end
 
 local ZOOM_MIN = 0.25
 local ZOOM_MAX = 5.0
+local DEFAULT_HINT_LABELS = "asdfghjklqwertyuiopzxcvbnm"
 
 local REDRAW_EVENTS = {
   focus_changed = true,
@@ -876,6 +897,240 @@ function M.reset_zoom(id)
   return M.set_zoom(id, 1.0)
 end
 
+--- Generate `count` prefix-free hint labels from `alphabet` (home-row single chars first).
+---@param count integer
+---@param alphabet? string
+---@return string[]
+function M._generate_hint_labels(count, alphabet)
+  if count <= 0 then
+    return {}
+  end
+  local raw = (type(alphabet) == "string" and alphabet ~= "") and alphabet or DEFAULT_HINT_LABELS
+  local chars = {}
+  local seen = {}
+  for i = 1, #raw do
+    local ch = raw:sub(i, i):lower()
+    if ch:match("[%w]") and not seen[ch] then
+      seen[ch] = true
+      chars[#chars + 1] = ch
+    end
+  end
+  if #chars < 2 then
+    chars = {}
+    for i = 1, #DEFAULT_HINT_LABELS do
+      chars[i] = DEFAULT_HINT_LABELS:sub(i, i)
+    end
+  end
+
+  local k = #chars
+  if count <= k then
+    local out = {}
+    for i = 1, count do
+      out[i] = chars[i]
+    end
+    return out
+  end
+
+  if count <= k * k then
+    local single = math.max(0, math.min(k - 1, math.floor((k * k - count) / (k - 1))))
+    local out = {}
+    for i = 1, single do
+      out[#out + 1] = chars[i]
+    end
+    for p = single + 1, k do
+      for q = 1, k do
+        out[#out + 1] = chars[p] .. chars[q]
+        if #out >= count then
+          return out
+        end
+      end
+    end
+    return out
+  end
+
+  local out = {}
+  for a = 1, k do
+    for b = 1, k do
+      for c = 1, k do
+        out[#out + 1] = chars[a] .. chars[b] .. chars[c]
+        if #out >= count then
+          return out
+        end
+      end
+    end
+  end
+  return out
+end
+
+local function normalize_hint_items(raw_items)
+  local out = {}
+  if type(raw_items) ~= "table" then
+    return out
+  end
+  for _, item in ipairs(raw_items) do
+    if type(item) == "table" and type(item.i) == "number" and type(item.u) == "number" and type(item.v) == "number" then
+      local href = item.href
+      if href == vim.NIL or type(href) ~= "string" or href == "" then
+        href = nil
+      end
+      out[#out + 1] = {
+        i = item.i,
+        u = item.u,
+        v = item.v,
+        href = href,
+        tag = type(item.tag) == "string" and item.tag or "",
+        editable = item.editable == true,
+        text = type(item.text) == "string" and item.text or "",
+        label = "",
+      }
+    end
+  end
+  return out
+end
+
+local function run_hint_picker(id, raw_items, opts)
+  if state.hint_active then
+    return
+  end
+  local items = {}
+  for _, item in ipairs(normalize_hint_items(raw_items)) do
+    local ok_link = (not opts.only_links) or (item.href ~= nil)
+    local ok_filter = true
+    if ok_link and type(opts.filter) == "function" then
+      local ok_f, keep = pcall(opts.filter, item)
+      ok_filter = ok_f and keep == true
+    end
+    if ok_link and ok_filter then
+      items[#items + 1] = item
+    end
+  end
+
+  if #items == 0 then
+    send_cmd("hints_set", id, { badges = {} })
+    vim.notify("vima.browser: no hint targets in view", vim.log.levels.INFO)
+    return
+  end
+
+  local labels = M._generate_hint_labels(#items, opts.labels)
+  for idx, item in ipairs(items) do
+    item.label = labels[idx]
+  end
+
+  local bs_key = vim.api.nvim_replace_termcodes("<BS>", true, false, true)
+  local function show_overlay(typed)
+    local badges = {}
+    for _, item in ipairs(items) do
+      if typed == "" or vim.startswith(item.label, typed) then
+        badges[#badges + 1] = {
+          u = item.u,
+          v = item.v,
+          label = item.label,
+          matched = #typed,
+        }
+      end
+    end
+    send_cmd("hints_set", id, { badges = badges })
+    pcall(vim.api.nvim_echo, { { "Hint: " .. typed, "ModeMsg" } }, false, {})
+    return badges
+  end
+
+  state.hint_active = true
+  local chosen = nil
+  local typed = ""
+
+  local ok_loop = pcall(function()
+    show_overlay("")
+    while true do
+      local ok_ch, ch = pcall(vim.fn.getcharstr)
+      if not ok_ch or type(ch) ~= "string" or ch == "" then
+        break
+      end
+      if ch == bs_key or ch == "\8" then
+        if #typed > 0 then
+          typed = typed:sub(1, -2)
+          show_overlay(typed)
+        else
+          break
+        end
+      elseif ch == "\27" or ch == "\3" or ch:byte(1) == 128 then
+        break
+      else
+        local next_typed = typed .. ch:lower()
+        local matches = {}
+        for _, item in ipairs(items) do
+          if vim.startswith(item.label, next_typed) then
+            matches[#matches + 1] = item
+          end
+        end
+        if #matches == 0 then
+          break
+        elseif #matches == 1 and matches[1].label == next_typed then
+          chosen = matches[1]
+          break
+        else
+          typed = next_typed
+          show_overlay(typed)
+        end
+      end
+    end
+  end)
+
+  state.hint_active = false
+  pcall(vim.api.nvim_echo, { { "" } }, false, {})
+  send_cmd("hints_set", id, { badges = {} })
+
+  if ok_loop and chosen then
+    if type(opts.action) == "function" then
+      local ok_act, act_err = pcall(opts.action, chosen)
+      if not ok_act then
+        vim.notify("vima.browser hints action error: " .. tostring(act_err), vim.log.levels.WARN)
+      end
+    else
+      send_cmd("hints_activate", id, { index = chosen.i })
+      if chosen.editable and opts.focus_on_input ~= false then
+        M.focus(id)
+      end
+    end
+  end
+end
+
+--- Start Vimium-style link hints on an embedded (`pane` / `float`) browser.
+--- Renders hint badges on Vima's DirectComposition Overlay Layer (unaffected by page CSP
+--- and safe with `allow_js = false`).
+---@param id vima.browser.Id
+---@param opts? vima.browser.HintOpts
+---@return boolean ok
+---@return string|nil err
+function M.hints(id, opts)
+  if id == nil then
+    return false, "browser id is required"
+  end
+  if state.hint_active then
+    return false, "hint mode is already active"
+  end
+  opts = opts or {}
+  local entry = state.browsers[id]
+  if entry and entry.mode ~= "pane" and entry.mode ~= "float" then
+    return false, "hints require an embedded pane or float browser"
+  end
+
+  state.next_hint_req_id = state.next_hint_req_id + 1
+  local req_id = state.next_hint_req_id
+  local gen = core().generation()
+  state.hint_callbacks[req_id] = {
+    generation = gen,
+    browser_id = id,
+    opts = opts,
+  }
+
+  local ok, err = send_cmd("hints_collect", id, { req_id = req_id })
+  if not ok then
+    state.hint_callbacks[req_id] = nil
+    return false, err
+  end
+  return true, nil
+end
+
 --- Find the browser attached to a window (defaults to current window).
 ---@param winid? integer
 ---@return vima.browser.Id|nil browser_id
@@ -1165,6 +1420,11 @@ local function cleanup_browser(browser_id)
       state.eval_callbacks[req_id] = nil
     end
   end
+  for req_id, entry in pairs(state.hint_callbacks) do
+    if entry.browser_id == browser_id then
+      state.hint_callbacks[req_id] = nil
+    end
+  end
   if #pending > 0 then
     local gen = state.generation
     vim.schedule(function()
@@ -1373,6 +1633,56 @@ function M._on_eval_result(payload)
   return true
 end
 
+--- Incoming GUI dispatch handler for link-hint collection results.
+---@param payload table
+---@return boolean accepted
+function M._on_hints_collected(payload)
+  if type(payload) ~= "table" then
+    return false
+  end
+  if payload.generation ~= state.generation then
+    return false
+  end
+
+  local req_id = payload.req_id
+  if req_id == nil then
+    return false
+  end
+
+  local entry = state.hint_callbacks[req_id]
+  state.hint_callbacks[req_id] = nil
+  if not entry or entry.generation ~= state.generation then
+    return false
+  end
+
+  local dispatch_gen = state.generation
+  local browser_id = entry.browser_id
+  local opts = entry.opts
+  local ok_val = payload.ok == true
+  local items_json = payload.items_json
+  local err_val = payload.error
+
+  vim.schedule(function()
+    if state.generation ~= dispatch_gen then
+      return
+    end
+    if not ok_val then
+      vim.notify("vima.browser hints failed: " .. tostring(err_val or "unknown error"), vim.log.levels.WARN)
+      return
+    end
+    local items = {}
+    if type(items_json) == "string" and items_json ~= "" then
+      local ok_dec, decoded = pcall(vim.json.decode, items_json)
+      if ok_dec and type(decoded) == "table" then
+        items = decoded
+      end
+    end
+    run_hint_picker(browser_id, items, opts)
+  end)
+
+  return true
+end
+
 --- Called on attach / :restart to revoke old generation callbacks & permissions cleanly
 --- without launching WebView2 (FR-5 / NFR-4).
 ---@param new_gen integer
@@ -1383,6 +1693,8 @@ function M._on_generation_change(new_gen, caps)
   state.generation = new_gen
   state.caps = type(caps) == "table" and vim.deepcopy(caps) or {}
   state.eval_callbacks = {}
+  state.hint_callbacks = {}
+  state.hint_active = false
   state.listeners = {}
   state.last_seq = 0
   state.closed_seen = {}
