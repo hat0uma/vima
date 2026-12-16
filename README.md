@@ -39,7 +39,7 @@ Windows 向けにネイティブ最適化された高速 Neovim GUI ホスト。
 | `runtime-lua/` | Neovim 用 Lua SDK（`require('vima')`, `require('vima.browser')`, `require('vima.cellwidths')`, ユーザーコマンド、ヘッドレス Lua テスト） |
 | `tools/` | 起動ベンチマーク、East Asian Ambiguous 表の生成スクリプト（`gen_ambiguous_widths.lua`、Unicode 18.0.0） |
 
-詳細な要件・技術決定事項は [doc/REQUIREMENTS.md](file:///C:/Users/hat0uma/Documents/vima/doc/REQUIREMENTS.md) および [doc/DECISIONS.md](file:///C:/Users/hat0uma/Documents/vima/doc/DECISIONS.md) を参照してください。
+詳細な要件・技術決定事項は [doc/REQUIREMENTS.md](doc/REQUIREMENTS.md) および [doc/DECISIONS.md](doc/DECISIONS.md) を参照してください。
 
 ---
 
@@ -290,6 +290,7 @@ browser.go_forward(id)
 
 -- スクロール・ズーム（既定キーマップは提供しないので、必要に応じて自分でマップする）
 browser.scroll(id, { dy = 3 })            -- dy > 0 下 / dy < 0 上、dx > 0 右 / dx < 0 左
+browser.scroll(id, { to = "top" })        -- ページ先頭へジャンプ（"bottom" で末尾）
 browser.set_zoom(id, 1.5)                 -- 0.25〜5.0 にクランプ
 browser.zoom(id, 0.1)                     -- 現在値からの相対変更
 browser.reset_zoom(id)                    -- 1.0 に戻す
@@ -332,6 +333,8 @@ vim.api.nvim_create_autocmd("FileType", {
     map("k", function(id) browser.scroll(id, { dy = -2 }) end, "Scroll up")
     map("<C-d>", function(id) browser.scroll(id, { dy = 8 }) end, "Scroll half page down")
     map("<C-u>", function(id) browser.scroll(id, { dy = -8 }) end, "Scroll half page up")
+    map("gg", function(id) browser.scroll(id, { to = "top" }) end, "Scroll to top")
+    map("G", function(id) browser.scroll(id, { to = "bottom" }) end, "Scroll to bottom")
     map("h", function(id) browser.scroll(id, { dx = -2 }) end, "Scroll left")
     map("l", function(id) browser.scroll(id, { dx = 2 }) end, "Scroll right")
 

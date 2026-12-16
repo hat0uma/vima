@@ -71,6 +71,12 @@ pub struct BrowserInstanceState {
     anchor_resolved: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrollTarget {
+    Top,
+    Bottom,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BrowserHostAction {
     Create {
@@ -118,6 +124,10 @@ pub enum BrowserHostAction {
         id: BrowserId,
         dx: f32,
         dy: f32,
+    },
+    ScrollTo {
+        id: BrowserId,
+        target: ScrollTarget,
     },
     SetZoom {
         id: BrowserId,
@@ -718,6 +728,15 @@ impl BrowserManager {
                 Ok(())
             }
             "scroll" => {
+                if let Some(to) = opt_str(opts, "to")? {
+                    if !matches!(to.as_str(), "top" | "bottom") {
+                        return Err("scroll to must be 'top' or 'bottom'".into());
+                    }
+                    if !matches!(&opts["dx"], Value::Nil) || !matches!(&opts["dy"], Value::Nil) {
+                        return Err("scroll cannot combine 'to' with dx/dy".into());
+                    }
+                    return Ok(());
+                }
                 let dx = number(&opts["dx"]).unwrap_or(0.0);
                 let dy = number(&opts["dy"]).unwrap_or(0.0);
                 if dx == 0.0 && dy == 0.0 {
@@ -809,11 +828,25 @@ impl BrowserManager {
             "reload" => BrowserHostAction::Reload { id },
             "go_back" => BrowserHostAction::GoBack { id },
             "go_forward" => BrowserHostAction::GoForward { id },
-            "scroll" => BrowserHostAction::Scroll {
-                id,
-                dx: number(&opts["dx"]).unwrap_or(0.0),
-                dy: number(&opts["dy"]).unwrap_or(0.0),
-            },
+            "scroll" => {
+                if let Some(to) = opt_str(opts, "to")? {
+                    let target = match to.as_str() {
+                        "top" => ScrollTarget::Top,
+                        "bottom" => ScrollTarget::Bottom,
+                        _ => return Err("scroll to must be 'top' or 'bottom'".into()),
+                    };
+                    if !matches!(&opts["dx"], Value::Nil) || !matches!(&opts["dy"], Value::Nil) {
+                        return Err("scroll cannot combine 'to' with dx/dy".into());
+                    }
+                    BrowserHostAction::ScrollTo { id, target }
+                } else {
+                    BrowserHostAction::Scroll {
+                        id,
+                        dx: number(&opts["dx"]).unwrap_or(0.0),
+                        dy: number(&opts["dy"]).unwrap_or(0.0),
+                    }
+                }
+            }
             "set_zoom" => {
                 let factor = opts["factor"]
                     .as_f64()
@@ -1966,6 +1999,30 @@ mod tests {
                 dx: 1.5,
                 dy: -3.0,
             }]
+        );
+        assert_eq!(
+            ok(&mut m, "scroll", a, vec![("to", "top".into())]),
+            [BrowserHostAction::ScrollTo {
+                id: a,
+                target: ScrollTarget::Top,
+            }]
+        );
+        assert_eq!(
+            ok(&mut m, "scroll", a, vec![("to", "bottom".into())]),
+            [BrowserHostAction::ScrollTo {
+                id: a,
+                target: ScrollTarget::Bottom,
+            }]
+        );
+        assert!(err(&mut m, "scroll", Some(a), vec![("to", "middle".into())]).contains("top"));
+        assert!(
+            err(
+                &mut m,
+                "scroll",
+                Some(a),
+                vec![("to", "top".into()), ("dy", 1.0.into())]
+            )
+            .contains("combine")
         );
 
         // SetZoom validates positive factor and clamps to [0.25, 5.0].

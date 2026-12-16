@@ -24,7 +24,7 @@ use crate::{
     input::{self, MouseEvent},
 };
 use gui_core::{
-    browser::BrowserHostAction,
+    browser::{BrowserHostAction, ScrollTarget},
     session::{RenderSnapshot, UiToCoreCommand as Command},
 };
 use gui_platform::*;
@@ -937,6 +937,7 @@ impl WebView2Host {
             | Reload { id }
             | GoBack { id }
             | GoForward { id }
+            | ScrollTo { id, .. }
             | SetZoom { id, .. }
             | EvalJs { id, .. }
             | PostMessage { id, .. }
@@ -986,6 +987,19 @@ impl WebView2Host {
                 Reload { .. } => webview.Reload(),
                 GoBack { .. } => webview.GoBack(),
                 GoForward { .. } => webview.GoForward(),
+                ScrollTo { target, .. } => {
+                    // Host-owned fixed script: never exposes Lua input and works even while unfocused.
+                    let script = match target {
+                        ScrollTarget::Top => {
+                            "(()=>{const e=document.scrollingElement||document.documentElement||document.body;if(e&&e.scrollTo){e.scrollTo({top:0,behavior:'instant'});}else if(e){e.scrollTop=0;}window.scrollTo(0,0);})()"
+                        }
+                        ScrollTarget::Bottom => {
+                            "(()=>{const e=document.scrollingElement||document.documentElement||document.body;const h=Math.max(e?e.scrollHeight:0,document.body?document.body.scrollHeight:0,document.documentElement?document.documentElement.scrollHeight:0);if(e&&e.scrollTo){e.scrollTo({top:h,behavior:'instant'});}else if(e){e.scrollTop=h;}window.scrollTo(0,h);})()"
+                        }
+                    };
+                    let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    webview.ExecuteScript(&HSTRING::from(script), &handler)
+                }
                 SetZoom { factor, .. } => controller.SetZoomFactor(factor),
                 EvalJs {
                     eval_req_id,

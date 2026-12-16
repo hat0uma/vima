@@ -54,6 +54,7 @@
 ---@class vima.browser.ScrollOpts
 ---@field dx? number Horizontal scroll steps (`dx > 0` right, `dx < 0` left).
 ---@field dy? number Vertical scroll steps (`dy > 0` down, `dy < 0` up).
+---@field to? "top" | "bottom" Jump directly to the top or bottom of the page (mutually exclusive with `dx`/`dy`).
 
 ---@class vima.browser.Info
 ---@field id vima.browser.Id Browser instance id.
@@ -792,7 +793,7 @@ function M.blur()
   return ok ~= nil, err
 end
 
---- Scroll a browser page by a number of steps (dy > 0 down, dy < 0 up, dx > 0 right, dx < 0 left).
+--- Scroll a browser page by a number of steps (`dx`/`dy`) or jump to `"top"` / `"bottom"` (`to`).
 ---@param id vima.browser.Id
 ---@param opts vima.browser.ScrollOpts
 ---@return boolean ok
@@ -804,7 +805,17 @@ function M.scroll(id, opts)
   if type(opts) ~= "table" then
     return false, "scroll opts must be a table"
   end
-  local dx, dy = opts.dx, opts.dy
+  local dx, dy, to = opts.dx, opts.dy, opts.to
+  if to ~= nil then
+    if to ~= "top" and to ~= "bottom" then
+      return false, "scroll to must be 'top' or 'bottom'"
+    end
+    if dx ~= nil or dy ~= nil then
+      return false, "scroll cannot combine 'to' with dx/dy"
+    end
+    local ok, err = send_cmd("scroll", id, { to = to })
+    return ok ~= nil, err
+  end
   if dx ~= nil and not is_finite_number(dx) then
     return false, "dx must be a finite number"
   end
