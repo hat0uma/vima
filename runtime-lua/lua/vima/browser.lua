@@ -135,7 +135,7 @@ local REDRAW_EVENTS = {
 local function schedule_redrawstatus()
   vim.schedule(function()
     if vim.v.exiting == vim.NIL then
-      pcall(vim.cmd.redrawstatus)
+      pcall(vim.cmd.redrawstatus, { bang = true })
     end
   end)
 end
@@ -337,6 +337,7 @@ local function bind_proxy_buffer(entry, buf)
   vim.b[buf].vima_browser_focused = entry.focused == true
   pcall(vim.api.nvim_buf_set_name, buf, "vima://browser/" .. tostring(entry.id))
   update_proxy_buffer(entry)
+  schedule_redrawstatus()
 end
 
 local function place_buffer_for_layout(buf, layout, target_winid)

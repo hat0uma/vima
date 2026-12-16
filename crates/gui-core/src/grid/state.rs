@@ -39,11 +39,13 @@ pub fn col_at_x(cells: &[GridCell], x: f32, cell_w: f32) -> usize {
     }
 }
 
-/// Per-window metadata the runtime-lua SDK reports, used to pick a font.
+/// Per-window metadata the runtime-lua SDK reports, used to pick a font and
+/// keep embedded browser panes below any Neovim winbar.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WindowMeta {
     pub winid: i64,
     pub buftype: String,
+    pub winbar: bool,
 }
 
 impl WindowMeta {
@@ -51,6 +53,7 @@ impl WindowMeta {
         Some(Self {
             winid: decode_nvim_ext_id(&value["winid"])?,
             buftype: value["buftype"].as_str()?.into(),
+            winbar: value["winbar"].as_bool().unwrap_or(false),
         })
     }
 
@@ -288,6 +291,10 @@ impl GridManager {
         self.grids
             .get(&grid_id)
             .map_or(FontRole::Editor, |g| g.font_role)
+    }
+
+    pub fn has_winbar(&self, winid: i64) -> bool {
+        self.windows.get(&winid).is_some_and(|w| w.winbar)
     }
 
     pub fn apply_grid_snapshot(&mut self, windows: Vec<WindowMeta>) {
@@ -673,6 +680,7 @@ mod tests {
         WindowMeta {
             winid,
             buftype: buftype.into(),
+            winbar: false,
         }
     }
 

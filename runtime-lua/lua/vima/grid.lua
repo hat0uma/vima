@@ -6,6 +6,7 @@
 ---@field generation integer
 ---@field winid integer
 ---@field buftype string
+---@field winbar boolean
 
 ---@class vima.grid
 local M = {}
@@ -28,11 +29,14 @@ function M.window_meta(winid)
     return nil
   end
   local ok_bt, buftype = pcall(vim.api.nvim_get_option_value, "buftype", { buf = bufnr })
+  local ok_info, info = pcall(vim.fn.getwininfo, wid)
+  local winbar = ok_info and type(info) == "table" and info[1] ~= nil and info[1].winbar == 1
 
   return {
     generation = core().generation(),
     winid = wid,
     buftype = ok_bt and buftype or "",
+    winbar = winbar,
   }
 end
 
@@ -95,13 +99,20 @@ function M._setup_hooks(augroup, generation)
     end,
   })
 
-  -- A plugin may set 'buftype' after its window is shown. Neovim makes the
-  -- buffer current while OptionSet runs, also for nvim_set_option_value().
+  -- A plugin may set 'buftype' or 'winbar' after its window is shown.
   vim.api.nvim_create_autocmd("OptionSet", {
     group = augroup,
-    pattern = "buftype",
-    callback = function()
+    pattern = { "buftype", "winbar" },
+    callback = function(ev)
       if core().generation() ~= generation then
+        return
+      end
+      if ev.match == "winbar" then
+        if vim.v.option_type == "global" then
+          M.send_snapshot()
+        else
+          M.send_win_meta(vim.api.nvim_get_current_win())
+        end
         return
       end
       send_buffer_windows(vim.api.nvim_get_current_buf())

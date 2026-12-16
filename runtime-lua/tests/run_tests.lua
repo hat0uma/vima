@@ -237,7 +237,15 @@ run_test("3. Window buftype reports & WinClosed (FR-1 / T2)", function()
   assert_eq(metas[#metas].generation, 4, "meta tagged with generation 4")
   local keys = vim.tbl_keys(metas[#metas])
   table.sort(keys)
-  assert_eq(table.concat(keys, ","), "buftype,generation,winid", "only what the GUI uses")
+  assert_eq(table.concat(keys, ","), "buftype,generation,winbar,winid", "only what the GUI uses")
+  assert_eq(metas[#metas].winbar, false, "winbar defaults to false")
+
+  -- Setting 'winbar' reports winbar=true so embedded browsers stay below it
+  reset_rpc_log()
+  vim.api.nvim_set_option_value("winbar", "test winbar", { win = split_win })
+  metas = metas_for(split_win)
+  assert_true(#metas >= 1 and metas[#metas].winbar == true, "OptionSet winbar reports winbar=true")
+  vim.api.nvim_set_option_value("winbar", "", { win = split_win })
 
   -- A plugin setting 'buftype' after showing the buffer is reported too
   reset_rpc_log()
