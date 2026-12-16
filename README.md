@@ -75,6 +75,15 @@ pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
 
 [Vima Windows](.github/workflows/neovim.yml) は `main` への push、PR、手動実行で Vima と[パッチ版 Neovim](tools/neovim/terminal-width.patch) をビルドします。テストに加えて ZIP を展開し、同梱版 Neovim と Lua SDK で起動できたことを確認してから成果物を保存します。
 
+### エクスプローラーの「Vima で開く」
+
+ZIP を常用する場所に展開し、そのフォルダーで PowerShell から `./context-menu.ps1` を実行します。現在のユーザーに登録され、既定のアプリは変わりません。Windows 11 では右クリック後に「その他のオプションを確認」を選びます。
+
+- ファイルを右クリックすると、そのファイルを開きます。
+- フォルダーまたはその背景を右クリックすると、その場所を作業ディレクトリにした新しいウィンドウを開きます。
+
+移動後は新しい場所で再登録してください。解除するには、展開先を削除する前に `./context-menu.ps1 -Remove` を実行します。
+
 ### Release Please
 
 `main` のビルドに成功すると、[Release Please](release-please-config.json) が Conventional Commits を集計してリリース PR を作成・更新します。機能追加には `feat:`、修正には `fix:`、破壊的変更には `feat!:` などを使います。初回は `v0.1.0` です。
@@ -125,6 +134,7 @@ vima.exe --config path\to\config.toml README.md
 
 その他の GUI フラグ:
 - `--nvim <bin>`: Neovim 実行ファイルを指定
+- `--cwd <dir>`: ローカル Neovim の作業ディレクトリを指定し、既存ウィンドウを再利用せずに起動
 - `--runtime-lua <dir>`: Lua SDK パスを上書き
 - `--gpu <auto|warp|hardware>`: GPU バックエンドを選択（既定 `auto` は WARP で初回描画した後、低優先度ワーカーで作成した既定ハードウェアアダプタへスワップチェーンをちらつきなく移行。既定アダプタが Intel GPU の場合は WARP のまま。`warp` は WARP のみ、`hardware` は最初から既定ハードウェアアダプタ + WARP フォールバック。`--daemon` では `auto` も `hardware` と同様に最初からハードウェア。他アダプタの自動選択は行わない）
 - `--log-startup-timings`: 起動タイミング計測 JSON を出力（`first_present_ms`、`--use-daemon` 時は `launcher_ipc_ms`、WARP からハードウェアへ移行した場合は `hw_gpu_ready_ms` 等を含む）

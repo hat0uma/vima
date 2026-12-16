@@ -14,6 +14,7 @@ try {
     Copy-Item $Vima "$stage/bin/vima.exe"
     Copy-Item $License "$stage/Neovim-LICENSE.txt"
     Copy-Item README.md $stage
+    Copy-Item tools/context-menu.ps1 $stage
     $sdk = New-Item -ItemType Directory -Path "$stage/runtime-lua"
     Copy-Item runtime-lua/lua, runtime-lua/plugin $sdk -Recurse
 
@@ -21,7 +22,7 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($stage.FullName, $zip)
     $root = "$work/unpacked"
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
-    foreach ($file in 'bin/vima.exe', 'bin/nvim.exe', 'bin/lua51.dll',
+    foreach ($file in 'context-menu.ps1', 'bin/vima.exe', 'bin/nvim.exe', 'bin/lua51.dll',
              'share/nvim/runtime/doc/help.txt', 'runtime-lua/plugin/vima.lua') {
         if (!(Test-Path -LiteralPath "$root/$file" -PathType Leaf)) { throw "Missing $file" }
     }

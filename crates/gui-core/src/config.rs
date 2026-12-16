@@ -453,8 +453,7 @@ pub struct CliArgs {
     pub gpu: Option<GpuPreference>,
     /// `--wait`: with `--use-daemon`, block until the launched session exits.
     pub wait: bool,
-    /// Not a flag: the working directory of a client the Resident Host
-    /// launches for. Local Neovim starts there.
+    /// Local Neovim's working directory, from `--cwd` or the resident client.
     pub cwd: Option<PathBuf>,
     /// Not a flag: where measurements are cached across launches (the GUI
     /// uses [`default_cache_dir`]). `None` keeps them in memory only.
@@ -484,6 +483,7 @@ impl CliArgs {
                     cli.config_path = Some(required_value(&mut args, "--config")?.into());
                 }
                 Some("--nvim") => cli.nvim_bin = Some(required_value(&mut args, "--nvim")?),
+                Some("--cwd") => cli.cwd = Some(required_value(&mut args, "--cwd")?.into()),
                 Some("--wsl") => {
                     let distro = if args.peek().is_some_and(|arg| !is_nvim_switch(arg)) {
                         Some(utf8_value(required_value(&mut args, "--wsl")?, "--wsl")?)
@@ -1069,6 +1069,15 @@ use_daemon = 'yes'"
             cli(&["--", "--single-instance"]).unwrap().single_instance,
             None
         );
+    }
+
+    #[test]
+    fn working_directory_is_separate_from_file_arguments() {
+        let args = cli(&["--cwd", "my project", "--", "a.txt"]).unwrap();
+        assert_eq!(args.cwd.as_deref(), Some(Path::new("my project")));
+        assert_eq!(args.nvim_args, ["a.txt"]);
+        assert!(cli(&["--cwd"]).is_err());
+        assert_eq!(cli(&["--", "--cwd"]).unwrap().cwd, None);
     }
 
     #[test]

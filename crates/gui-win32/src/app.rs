@@ -1393,7 +1393,10 @@ impl Host {
                 *path = cwd.join(&*path);
             }
         }
-        cli.cwd = Some(cwd);
+        cli.cwd = Some(match cli.cwd {
+            Some(dir) => cwd.join(dir),
+            None => cwd,
+        });
         cli.cache_dir = default_cache_dir();
         let mut config = cli.load_config()?;
         if config.startup.runtime_lua_dir.is_none() {
@@ -1778,6 +1781,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         config.startup.runtime_lua_dir = runtime_dir();
     }
     let reuse = config.startup.single_instance
+        && cli.cwd.is_none()
         && !cli.use_daemon
         && !cli.wait
         && !cli.daemon
