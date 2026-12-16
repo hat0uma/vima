@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.4.0](https://github.com/hat0uma/vima/compare/v0.3.0...v0.4.0) (2026-12-16)
+
+
+### Features
+
+* add browser focus border, blur/scroll/zoom actions, and history state ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+* add browser link-hint host commands and overlay badges ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+* add browser.hints() Vimium-style link hints Lua API and tests ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+* add EmmyLua type annotations to Lua SDK modules ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+* add top/bottom jump scrolling to browser scroll API ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+* enhance browser UX with link hints, scroll/zoom APIs, and focus indicator ([#5](https://github.com/hat0uma/vima/issues/5)) ([8011f18](https://github.com/hat0uma/vima/commit/8011f18ec1e5e87399bb4a53552bdf47538d2a27))
+* expose browser focus/scroll/zoom Lua APIs and proxy-buffer pane defaults ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+
+
+### Bug Fixes
+
+* inset embedded browser panes below Neovim winbar ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+* keep detached browser windows in front and open target=_blank links in pane ([2288a42](https://github.com/hat0uma/vima/commit/2288a426338283c9a32a8faf8f13440fc086a460))
+
 ## [0.3.0](https://github.com/hat0uma/vima/compare/v0.2.0...v0.3.0) (2026-12-16)
 
 
