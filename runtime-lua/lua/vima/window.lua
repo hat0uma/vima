@@ -1,5 +1,30 @@
 -- FR-3: Window externalization (detach) and re-attachment helpers.
 
+---@class vima.window.DetachOpts
+---@field width? integer External window width in columns.
+---@field height? integer External window height in rows.
+
+---@class vima.window.State
+---@field winid integer
+---@field bufnr integer
+---@field view table
+---@field config table
+---@field tabpage integer
+---@field is_float boolean
+---@field is_external boolean
+---@field width integer
+---@field height integer
+---@field neighbor_winid? integer
+---@field split_dir? "left" | "right" | "above" | "below"
+
+---@class vima.window.ExternalizeResult
+---@field ok boolean
+---@field winid? integer
+---@field saved? vima.window.State
+---@field used_fallback? boolean
+---@field error? string
+
+---@class vima.window
 local M = {}
 
 local saved_states = {}
@@ -151,8 +176,8 @@ local function infer_split_relation(winid, tabpage)
 end
 
 --- Capture buffer, view, config, dimensions, and split layout context for a window.
----@param winid integer|nil
----@return table|nil state
+---@param winid? integer
+---@return vima.window.State|nil state
 ---@return string|nil err
 function M.capture_state(winid)
   local wid = winid or vim.api.nvim_get_current_win()
@@ -224,7 +249,7 @@ end
 
 --- Return the saved pre-detach state for a window (if any).
 ---@param winid integer
----@return table|nil
+---@return vima.window.State|nil
 function M.get_saved_state(winid)
   return saved_states[winid]
 end
@@ -239,9 +264,9 @@ end
 --- Externalize a window into an ext_multigrid external window.
 --- Tries nvim_win_set_config first (preserving winid, grid, unsaved buffer, and terminal jobs
 --- on Neovim 0.13+), with a safe nvim_open_win + rollback fallback for older Neovim versions.
----@param winid integer|nil
----@param opts table|nil
----@return table result
+---@param winid? integer
+---@param opts? vima.window.DetachOpts
+---@return vima.window.ExternalizeResult result
 ---@return string|nil err
 function M.externalize(winid, opts)
   local wid = winid or vim.api.nvim_get_current_win()
@@ -406,9 +431,10 @@ function M.reattach(winid)
 end
 
 --- Notify the GUI host to detach a window into an external OS window.
----@param winid integer|nil
----@param opts table|nil
----@return boolean, string|nil
+---@param winid? integer
+---@param opts? vima.window.DetachOpts
+---@return boolean ok
+---@return string|nil err
 function M.request_detach(winid, opts)
   local wid = winid or vim.api.nvim_get_current_win()
   opts = opts or {}

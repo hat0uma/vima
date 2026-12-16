@@ -2,6 +2,12 @@
 -- get [font.terminal], special buffers (help, quickfix, plugin panels)
 -- [font.ui] and everything else [font.editor].
 
+---@class vima.grid.WindowMeta
+---@field generation integer
+---@field winid integer
+---@field buftype string
+
+---@class vima.grid
 local M = {}
 
 local function core()
@@ -9,8 +15,8 @@ local function core()
 end
 
 --- Metadata of a Neovim window for the GUI.
----@param winid integer|nil
----@return table|nil
+---@param winid? integer
+---@return vima.grid.WindowMeta|nil
 function M.window_meta(winid)
   local wid = winid or vim.api.nvim_get_current_win()
   if type(wid) ~= "number" or not vim.api.nvim_win_is_valid(wid) then

@@ -4,6 +4,7 @@
 -- :terminal buffers out of setcellwidths() (has('term_ignore_cellwidths'))
 -- asks for them: programs in a terminal lay out by their own widths.
 
+---@class vima.cellwidths
 local M = {}
 
 local state = {
