@@ -74,6 +74,10 @@ pwsh -File tools/bench_compare.ps1 -Head target/release/vima.exe -Scenario confi
 pwsh -File tools/bench_compare.ps1 -Base path\to\old\vima.exe -Head target/release/vima.exe
 ```
 
+### ライセンス
+
+Vima は [MIT ライセンス](LICENSE) で配布します。パッチ版 Neovim、Unicode データ、その他の同梱物には各提供元のライセンスが適用されます。[第三者の権利表示と再ビルド手順](THIRD-PARTY.md)を参照してください。
+
 ### Windows x64 版の配布とリリース
 
 [Releases](https://github.com/hat0uma/vima/releases) または [GitHub Actions](https://github.com/hat0uma/vima/actions/workflows/neovim.yml) から配布形式を選びます。

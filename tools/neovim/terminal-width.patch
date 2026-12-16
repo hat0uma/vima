@@ -413,3 +413,15 @@ index 2b252a2c1..d7bfc8af8 100644
      int width = cli.cells;
 
      if (state->at_phantom || state->pos.col + width > THISROWWIDTH(state)) {
+diff --git a/src/nvim/version.c b/src/nvim/version.c
+--- a/src/nvim/version.c
++++ b/src/nvim/version.c
+@@ -45,7 +45,7 @@
+   "." STR(NVIM_VERSION_MINOR) "." STR(NVIM_VERSION_PATCH) \
+   NVIM_VERSION_PRERELEASE
+ #endif
+-#define NVIM_VERSION_LONG "NVIM " NVIM_VERSION_MEDIUM  // NOLINT(bugprone-suspicious-missing-comma)
++#define NVIM_VERSION_LONG "NVIM " NVIM_VERSION_MEDIUM " (Vima modified)"  // NOLINT(bugprone-suspicious-missing-comma)
+
+ char *Versions[] = { "8.1", "8.2", "9.0", "9.1", "9.2" };
+ char *longVersion = NVIM_VERSION_LONG;

@@ -1,7 +1,7 @@
 # Phase 0 技術決定事項・実機検証結果（DECISIONS）
 
 - **作成日**: 2026-12-15
-- **対象**: [REQUIREMENTS.md](file:///C:/Users/hat0uma/Documents/vima/doc/REQUIREMENTS.md) 第 8 節「実装前に確定する事項と参照資料」の正式確定版
+- **対象**: [REQUIREMENTS.md](REQUIREMENTS.md) 第 8 節「実装前に確定する事項と参照資料」の正式確定版
 
 本文書は、Phase 0 で実機環境に対して検証した前提条件・クレート固定・Neovim プロトコル挙動の確定事項を記録する。
 
@@ -138,7 +138,7 @@
   - `nvim --embed` の起動および `D3D11CreateDevice` バックグラウンドワーカーを先行させ、初期 DirectWrite メトリクス計測や `ShowWindow` 完了を待たずに並列進行させることで、T9（`vima.exe` 単独・非遅延起動）互換のまま起動時間を短縮した。
   - 計測テレメトリには `first_present_ms`（Neovim コンテンツを含む初回 `Present`）を追加している。
 - **オプションの Resident Host モード（`--daemon` / `--use-daemon`）**:
-  - [REQUIREMENTS.md](file:///C:/Users/hat0uma/Documents/vima/doc/REQUIREMENTS.md) §4.5 に従い、`startup.use_daemon` は既定 `false`（非常駐起動が既定）とする。
+  - [REQUIREMENTS.md](REQUIREMENTS.md) §4.5 に従い、`startup.use_daemon` は既定 `false`（非常駐起動が既定）とする。
   - ホストはユーザーごとのローカル名前付きパイプ `\\.\pipe\vima-host-<USERNAME>`（`FILE_FLAG_FIRST_PIPE_INSTANCE` により単一ホストを保証、`--daemon-pipe` / `startup.daemon_pipe` で変更可能）で待機し、4 バイト little-endian 長プレフィックス付き msgpack フレーム（最大 16 MiB）で `launch` / `status` / `stop` を処理する。
   - WebView2 は Resident Host 内でも引き続き完全遅延初期化とし、ブラウザ未使用セッションでは生成しない。
   - 各起動は独立した新規 `nvim --embed` セッションとして生成し、クライアントの作業ディレクトリ（`cwd`）継承およびセッション単位の `FontConfig` / `guifont` 状態分離を維持する。

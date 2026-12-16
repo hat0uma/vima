@@ -102,6 +102,7 @@ jobs:
           key: nvim-windows-2022-x64-${{ hashFiles('.github/workflows/neovim.yml', 'tools/neovim/**') }}
           path: |
             target/nvim-ci/dist
+            target/neovim-source.zip
             target/nvim-ci/LICENSE.txt
             target/nvim-ci/.github/scripts/env.ps1
 
@@ -149,12 +150,23 @@ jobs:
           Copy-Item ../../tools/neovim/terminal_width_spec.lua $env:TEST_FILE
           cmake --build build --target functionaltest
 
+      - name: Bundle Neovim sources for relinking
+        if: steps.nvim.outputs.cache-hit != 'true'
+        run: ./tools/neovim/package-source.ps1
+
       - name: Test Vima with the bundled Neovim
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:VIMA_TEST_NVIM = (Resolve-Path target/nvim-ci/dist/bin/nvim.exe).Path
+          if ((& $env:VIMA_TEST_NVIM --version)[0] -notmatch 'Vima modified') { throw 'Missing Neovim modification notice' }
           & $env:VIMA_TEST_NVIM --clean --headless -c "if !has('term_ignore_cellwidths') | cquit | endif" -c 'qa!'
           cargo test --locked --workspace --lib --bins --test grid_live_integration
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: target/neovim-source.zip
+          archive: false
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -290,13 +302,18 @@ jobs:
         with:
           name: vima-win64-setup.exe
           skip-decompress: true
-      - name: Publish the ZIP and installer
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: neovim-source.zip
+          skip-decompress: true
+      - name: Publish the ZIP, installer and Neovim sources
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.release-please.outputs.tag }}
         run: |
           unzip -tq vima-win64.zip
+          unzip -tq neovim-source.zip
           test -s vima-win64-setup.exe
-          gh release upload "$TAG" vima-win64.zip vima-win64-setup.exe --clobber
+          gh release upload "$TAG" vima-win64.zip vima-win64-setup.exe neovim-source.zip --clobber
           gh release edit "$TAG" --draft=false

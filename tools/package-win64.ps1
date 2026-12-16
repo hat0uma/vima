@@ -13,7 +13,10 @@ try {
     }
     Copy-Item $Vima "$stage/bin/vima.exe"
     Copy-Item $License "$stage/Neovim-LICENSE.txt"
-    Copy-Item README.md $stage
+    Copy-Item README.md, LICENSE, THIRD-PARTY.md $stage
+    Copy-Item licenses, doc $stage -Recurse
+    $patches = New-Item -ItemType Directory -Path "$stage/tools/neovim" -Force
+    Copy-Item tools/neovim/terminal-width.patch $patches
     Copy-Item tools/context-menu.ps1 $stage
     $source = Join-Path $PSScriptRoot 'explorer'
     Copy-Item "$source/AppxManifest.xml" $stage
@@ -36,6 +39,8 @@ try {
     $root = "$work/unpacked"
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
     foreach ($file in 'context-menu.ps1', 'bin/vima.exe', 'bin/nvim.exe', 'bin/lua51.dll',
+             'LICENSE', 'THIRD-PARTY.md', 'Neovim-LICENSE.txt', 'tools/neovim/terminal-width.patch',
+             'licenses/Rust.txt', 'licenses/WebView2.txt', 'licenses/Unicode.txt', 'licenses/Neovim-dependencies.txt',
              'AppxManifest.xml', 'explorer/VimaExplorer.dll', 'explorer/Vima.ico', 'explorer/Vima.png',
              'share/nvim/runtime/doc/help.txt', 'runtime-lua/plugin/vima.lua') {
         if (!(Test-Path -LiteralPath "$root/$file" -PathType Leaf)) { throw "Missing $file" }
