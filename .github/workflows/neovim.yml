@@ -13,12 +13,32 @@ jobs:
   windows:
     runs-on: windows-2022
     timeout-minutes: 40
+    env:
+      CARGO_TARGET_DIR: target/rust
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> target/rust"
+
+      # The workflow pins the upstream revision and contains the build flags.
+      # Cache only installed files and the MSVC setup script after a successful run.
+      - name: Restore tested Neovim
+        id: nvim
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          key: nvim-windows-2022-x64-${{ hashFiles('.github/workflows/neovim.yml', 'tools/neovim/**') }}
+          path: |
+            target/nvim-ci/dist
+            target/nvim-ci/LICENSE.txt
+            target/nvim-ci/.github/scripts/env.ps1
+
       - uses: actions/checkout@v6
+        if: steps.nvim.outputs.cache-hit != 'true'
         with:
           repository: neovim/neovim
           ref: ffbd283ed50a733f1180eafa249f66387f8ddab8
@@ -27,6 +47,7 @@ jobs:
           persist-credentials: false
 
       - name: Apply terminal width patch
+        if: steps.nvim.outputs.cache-hit != 'true'
         working-directory: target/nvim-ci
         run: git apply --index --whitespace=error ../../tools/neovim/terminal-width.patch
 
@@ -35,6 +56,7 @@ jobs:
         run: ./.github/scripts/env.ps1
 
       - name: Build bundled dependencies
+        if: steps.nvim.outputs.cache-hit != 'true'
         working-directory: target/nvim-ci
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -42,6 +64,7 @@ jobs:
           cmake --build .deps
 
       - name: Build and install Neovim
+        if: steps.nvim.outputs.cache-hit != 'true'
         working-directory: target/nvim-ci
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -50,27 +73,27 @@ jobs:
           cmake --install build --prefix "$PWD/dist"
 
       - name: Test terminal placement, wrapping and cursor motion
+        if: steps.nvim.outputs.cache-hit != 'true'
         working-directory: target/nvim-ci
         run: |
           $env:TEST_FILE = 'test/functional/terminal/terminal_width_spec.lua'
           Copy-Item ../../tools/neovim/terminal_width_spec.lua $env:TEST_FILE
           cmake --build build --target functionaltest
 
-      - name: Check installed Neovim with Vima
+      - name: Test Vima with the bundled Neovim
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $env:VIMA_TEST_NVIM = (Resolve-Path target/nvim-ci/dist/bin/nvim.exe).Path
           & $env:VIMA_TEST_NVIM --clean --headless -c "if !has('term_ignore_cellwidths') | cquit | endif" -c 'qa!'
-          cargo test --locked -p gui-core --test grid_live_integration
+          cargo test --locked --workspace --lib --bins --test grid_live_integration
 
-      - name: Test and build Vima
+      - name: Build Vima
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --locked --workspace --lib --bins
           cargo build --locked --release -p gui-win32
 
       - name: Package and launch the extracted application
-        run: ./tools/package-win64.ps1
+        run: ./tools/package-win64.ps1 -Vima "$env:CARGO_TARGET_DIR/release/vima.exe"
 
       - name: Build the per-user installer
         run: |
