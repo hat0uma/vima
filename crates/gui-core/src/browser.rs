@@ -33,12 +33,20 @@ pub struct QueuedBrowserOp {
     pub opts: Value,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AnchorLostPolicy {
+    #[default]
+    Detach,
+    Hide,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowserInstanceState {
     pub id: BrowserId,
     pub lifecycle: BrowserLifecycle,
     pub mode: BrowserMode,
     pub previous_mode: Option<BrowserMode>,
+    pub anchor_lost_policy: AnchorLostPolicy,
     /// Physical pixel bounds in `window_id` for pane and float modes.
     pub bounds: Option<RectF>,
     pub window_id: WindowId,
@@ -78,6 +86,9 @@ pub enum BrowserHostAction {
         bounds: Option<RectF>,
     },
     Detach {
+        id: BrowserId,
+    },
+    Hide {
         id: BrowserId,
     },
     Navigate {
@@ -424,8 +435,21 @@ fn parse_mode(opts: &Value, default_window: bool) -> Result<BrowserMode, String>
             anchor_grid: grid_id.unwrap_or(1),
             rect: parse_cell_rect(&opts["bounds"])?.ok_or("float mode requires bounds")?,
         }),
+        Some("hidden") => Ok(BrowserMode::Hidden),
         None => Err("mode is required".into()),
         Some(other) => Err(format!("unknown browser mode '{other}'")),
+    }
+}
+
+fn parse_anchor_lost_policy(opts: &Value) -> Result<Option<AnchorLostPolicy>, String> {
+    match &opts["on_anchor_lost"] {
+        Value::Nil => Ok(None),
+        v => match v.as_str() {
+            Some("detach") => Ok(Some(AnchorLostPolicy::Detach)),
+            Some("hide") => Ok(Some(AnchorLostPolicy::Hide)),
+            Some(other) => Err(format!("unknown on_anchor_lost policy '{other}'")),
+            None => Err("on_anchor_lost must be a string".into()),
+        },
     }
 }
 
@@ -585,6 +609,7 @@ impl BrowserManager {
             return Err(format!("refusing to open URL '{url}'"));
         }
         let mode = parse_mode(opts, true)?;
+        let anchor_lost_policy = parse_anchor_lost_policy(opts)?.unwrap_or_default();
         let options = BrowserOpenOptions {
             url: if html.is_some() { None } else { url.clone() },
             html: html.clone(),
@@ -605,6 +630,7 @@ impl BrowserManager {
                 lifecycle: BrowserLifecycle::PendingInit,
                 mode,
                 previous_mode: None,
+                anchor_lost_policy,
                 bounds: None,
                 window_id: WindowId::MAIN,
                 title: options.title.clone(),
@@ -632,8 +658,11 @@ impl BrowserManager {
     /// requests fail synchronously even while WebView2 initializes.
     fn validate(op: &str, opts: &Value) -> Result<(), String> {
         match op {
-            "close" | "focus" | "detach" | "reload" | "go_back" | "go_forward" => Ok(()),
-            "attach" => parse_mode(opts, false).map(drop),
+            "close" | "focus" | "detach" | "hide" | "reload" | "go_back" | "go_forward" => Ok(()),
+            "attach" => {
+                parse_mode(opts, false)?;
+                parse_anchor_lost_policy(opts).map(drop)
+            }
             "navigate" => {
                 let url = opt_str(opts, "url")?.ok_or("url is required")?;
                 if is_navigable_url(&url) {
@@ -676,8 +705,14 @@ impl BrowserManager {
             "focus" => BrowserHostAction::Focus { id },
             "attach" => {
                 let mode = parse_mode(opts, false)?;
+                if let Some(policy) = parse_anchor_lost_policy(opts)? {
+                    instance.anchor_lost_policy = policy;
+                }
                 if mode == BrowserMode::Window {
                     return Self::apply_op(instance, config, "detach", opts);
+                }
+                if mode == BrowserMode::Hidden {
+                    return Self::apply_op(instance, config, "hide", opts);
                 }
                 instance.previous_mode = Some(instance.mode);
                 instance.mode = mode;
@@ -696,7 +731,18 @@ impl BrowserManager {
                 instance.previous_mode = Some(instance.mode);
                 instance.mode = BrowserMode::Window;
                 instance.bounds = None;
+                instance.anchor_resolved = false;
                 BrowserHostAction::Detach { id }
+            }
+            "hide" => {
+                if instance.mode == BrowserMode::Hidden {
+                    return Ok(Vec::new());
+                }
+                instance.previous_mode = Some(instance.mode);
+                instance.mode = BrowserMode::Hidden;
+                instance.bounds = None;
+                instance.anchor_resolved = false;
+                BrowserHostAction::Hide { id }
             }
             "navigate" => BrowserHostAction::Navigate {
                 id,
@@ -977,7 +1023,7 @@ impl BrowserManager {
             if matches!(
                 instance.lifecycle,
                 BrowserLifecycle::Closing | BrowserLifecycle::Closed
-            ) || instance.mode == BrowserMode::Window
+            ) || matches!(instance.mode, BrowserMode::Window | BrowserMode::Hidden)
             {
                 continue;
             }
@@ -998,13 +1044,20 @@ impl BrowserManager {
                         actions.push(BrowserHostAction::UpdateBounds { id, bounds });
                     }
                 }
-                None if instance.anchor_resolved => {
-                    instance.previous_mode = None;
-                    instance.mode = BrowserMode::Window;
-                    instance.bounds = None;
-                    instance.window_id = WindowId::MAIN;
-                    actions.push(BrowserHostAction::Detach { id });
-                }
+                None if instance.anchor_resolved => match instance.anchor_lost_policy {
+                    AnchorLostPolicy::Detach => {
+                        instance.previous_mode = None;
+                        instance.mode = BrowserMode::Window;
+                        instance.bounds = None;
+                        instance.window_id = WindowId::MAIN;
+                        actions.push(BrowserHostAction::Detach { id });
+                    }
+                    AnchorLostPolicy::Hide => {
+                        if instance.bounds.take().is_some() {
+                            actions.push(BrowserHostAction::Hide { id });
+                        }
+                    }
+                },
                 None => {}
             }
         }
@@ -1019,7 +1072,7 @@ impl BrowserManager {
             .filter(|i| i.lifecycle == BrowserLifecycle::Ready)
             .filter_map(|i| {
                 let is_float = match i.mode {
-                    BrowserMode::Window => return None,
+                    BrowserMode::Window | BrowserMode::Hidden => return None,
                     BrowserMode::Pane { .. } => false,
                     BrowserMode::Float { .. } => true,
                 };
@@ -1702,5 +1755,98 @@ mod tests {
         let (res, _) = m.handle_lua_command(3, "open", None, &Value::Nil);
         assert_eq!(res["ok"], Value::from(false));
         assert!(m.reassociate(window, 3).is_err());
+    }
+
+    #[test]
+    fn hide_and_on_anchor_lost_hide_keep_browser_without_detaching() {
+        let mut m = manager();
+        let id = open(
+            &mut m,
+            vec![
+                ("mode", "pane".into()),
+                ("winid", 1001.into()),
+                ("on_anchor_lost", "hide".into()),
+            ],
+        );
+        m.on_host_ready(id);
+        let rect = RectF {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        assert_eq!(
+            m.update_anchors(&|_: &BrowserMode| Some((WindowId::MAIN, rect))),
+            [BrowserHostAction::UpdateBounds { id, bounds: rect }]
+        );
+        assert_eq!(m.surfaces().len(), 1);
+
+        // Anchor disappears (e.g. tab switch): hide instead of detaching.
+        assert_eq!(
+            m.update_anchors(&|_: &BrowserMode| None),
+            [BrowserHostAction::Hide { id }]
+        );
+        assert!(m.surfaces().is_empty());
+        assert!(matches!(
+            m.instance(id).unwrap().mode,
+            BrowserMode::Pane { winid: 1001, .. }
+        ));
+        // Repeated redraws while hidden do not spam Hide.
+        assert!(m.update_anchors(&|_: &BrowserMode| None).is_empty());
+
+        // Anchor returns (e.g. switch back to tab): re-shown immediately.
+        assert_eq!(
+            m.update_anchors(&|_: &BrowserMode| Some((WindowId::MAIN, rect))),
+            [BrowserHostAction::UpdateBounds { id, bounds: rect }]
+        );
+        assert_eq!(m.surfaces().len(), 1);
+
+        // Explicit hide removes surface and is idempotent.
+        assert_eq!(
+            ok(&mut m, "hide", id, vec![]),
+            [BrowserHostAction::Hide { id }]
+        );
+        assert!(ok(&mut m, "hide", id, vec![]).is_empty());
+        assert_eq!(m.instance(id).unwrap().mode, BrowserMode::Hidden);
+        assert!(m.surfaces().is_empty());
+        assert!(
+            m.update_anchors(&|_: &BrowserMode| Some((WindowId::MAIN, rect)))
+                .is_empty(),
+            "explicitly hidden browser stays hidden until re-attached"
+        );
+
+        // Re-attaching to another window restores pane mode.
+        assert!(matches!(
+            ok(
+                &mut m,
+                "attach",
+                id,
+                vec![
+                    ("mode", "pane".into()),
+                    ("winid", 1002.into()),
+                    ("on_anchor_lost", "hide".into()),
+                ]
+            )[..],
+            [BrowserHostAction::Attach {
+                mode: BrowserMode::Pane { winid: 1002, .. },
+                ..
+            }]
+        ));
+        assert_eq!(
+            m.update_anchors(&|_: &BrowserMode| Some((WindowId::MAIN, rect))),
+            [BrowserHostAction::UpdateBounds { id, bounds: rect }]
+        );
+        assert_eq!(m.surfaces().len(), 1);
+
+        // Explicit hide -> detach moves cleanly to standalone window.
+        assert_eq!(
+            ok(&mut m, "hide", id, vec![]),
+            [BrowserHostAction::Hide { id }]
+        );
+        assert_eq!(
+            ok(&mut m, "detach", id, vec![]),
+            [BrowserHostAction::Detach { id }]
+        );
+        assert_eq!(m.instance(id).unwrap().mode, BrowserMode::Window);
     }
 }
