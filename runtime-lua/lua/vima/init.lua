@@ -6,6 +6,18 @@ local cellwidths = require("vima.cellwidths")
 local grid = require("vima.grid")
 local window = require("vima.window")
 
+---@class vima.Capabilities
+---@field browser_allowed? boolean
+---@field browser? boolean
+---@field is_remote? boolean
+---@field platform? string
+---@field ext_multigrid? boolean
+
+---@class vima
+---@field browser vima.browser
+---@field cellwidths vima.cellwidths
+---@field grid vima.grid
+---@field window vima.window
 local M = {
   browser = browser,
   cellwidths = cellwidths,
@@ -39,7 +51,7 @@ function M.generation()
 end
 
 --- Return a defensive copy of the capabilities advertised by the GUI host.
----@return table
+---@return vima.Capabilities
 function M.capabilities()
   return vim.deepcopy(state.caps)
 end
@@ -154,16 +166,18 @@ function M._detach()
 end
 
 --- Request the GUI host to detach a window into an external OS window (FR-3).
----@param winid integer|nil
----@param opts table|nil
----@return boolean, string|nil
+---@param winid? integer
+---@param opts? vima.window.DetachOpts
+---@return boolean ok
+---@return string|nil err
 function M.detach_window(winid, opts)
   return window.request_detach(winid, opts)
 end
 
 --- Request the GUI host to reattach an external window into Neovim (FR-3).
----@param winid integer|nil
----@return boolean, string|nil
+---@param winid? integer
+---@return boolean ok
+---@return string|nil err
 function M.reattach_window(winid)
   return window.request_reattach(winid)
 end

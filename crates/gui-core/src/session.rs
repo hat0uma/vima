@@ -294,6 +294,14 @@ pub enum UiToCoreCommand {
         result: Option<String>,
         error: Option<String>,
     },
+    BrowserHintsCollected {
+        id: BrowserId,
+        req_id: u64,
+        doc_gen: u64,
+        ok: bool,
+        items_json: Option<String>,
+        error: Option<String>,
+    },
     RetryRestart,
     Shutdown,
 }
@@ -1245,6 +1253,8 @@ impl Session {
         if roles_changed || self.lua_settled() != self.latest.lua_settled {
             let snapshot = self.build_snapshot();
             self.publish_snapshot(snapshot);
+        } else {
+            self.emit_browser_snapshot();
         }
     }
 
@@ -1491,9 +1501,10 @@ impl Session {
     fn publish_snapshot(&mut self, mut snapshot: RenderSnapshot) {
         let actions = {
             let surfaces = &snapshot.surfaces;
+            let grid = &self.grid;
             let cell = self.cell;
             self.browser
-                .update_anchors(&|mode| resolve_browser_anchor(mode, surfaces, cell))
+                .update_anchors(&|mode| resolve_browser_anchor(mode, surfaces, cell, grid))
         };
         for action in actions {
             self.emit(CoreToUiEvent::BrowserAction(action));
@@ -1510,9 +1521,10 @@ impl Session {
     fn emit_browser_actions(&mut self, mut actions: Vec<BrowserHostAction>) {
         if self.latest.generation > 0 {
             let surfaces = &self.latest.surfaces;
+            let grid = &self.grid;
             let cell = self.cell;
             self.browser.resolve_action_anchors(&mut actions, &|mode| {
-                resolve_browser_anchor(mode, surfaces, cell)
+                resolve_browser_anchor(mode, surfaces, cell, grid)
             });
         }
         for action in actions {
@@ -1527,9 +1539,10 @@ impl Session {
         }
         let actions = {
             let surfaces = &self.latest.surfaces;
+            let grid = &self.grid;
             let cell = self.cell;
             self.browser
-                .update_anchors(&|mode| resolve_browser_anchor(mode, surfaces, cell))
+                .update_anchors(&|mode| resolve_browser_anchor(mode, surfaces, cell, grid))
         };
         for action in actions {
             self.emit(CoreToUiEvent::BrowserAction(action));
@@ -1884,6 +1897,25 @@ impl Session {
                     conn.notify(
                         "nvim_exec_lua",
                         lua_bridge::browser_eval_result_call(result.to_lua_payload()),
+                    );
+                }
+            }
+            C::BrowserHintsCollected {
+                id,
+                req_id,
+                doc_gen,
+                ok,
+                items_json,
+                error,
+            } => {
+                if let Some(result) = self
+                    .browser
+                    .on_host_hints_collected(id, req_id, doc_gen, ok, items_json, error)
+                    && let Some(conn) = &self.conn
+                {
+                    conn.notify(
+                        "nvim_exec_lua",
+                        lua_bridge::browser_hints_collected_call(result.to_lua_payload()),
                     );
                 }
             }
@@ -2316,6 +2348,7 @@ fn resolve_browser_anchor(
     mode: &gui_platform::BrowserMode,
     surfaces: &[GridSurface],
     cell: CellMetrics,
+    grid: &GridManager,
 ) -> Option<(WindowId, RectF)> {
     use gui_platform::BrowserMode;
     match *mode {
@@ -2325,7 +2358,12 @@ fn resolve_browser_anchor(
                 (winid != 0 && s.winid == Some(winid))
                     || (winid == 0 && grid_id != 0 && s.grid_id == grid_id)
             })?;
-            Some((surface.window_id, surface.rect))
+            let mut rect = surface.rect;
+            if surface.winid.is_some_and(|w| grid.has_winbar(w)) && rect.height > cell.line_height {
+                rect.y += cell.line_height;
+                rect.height -= cell.line_height;
+            }
+            Some((surface.window_id, rect))
         }
         BrowserMode::Float { anchor_grid, rect } => {
             let anchor = surfaces.iter().find(|s| s.grid_id == anchor_grid)?;

@@ -237,7 +237,15 @@ run_test("3. Window buftype reports & WinClosed (FR-1 / T2)", function()
   assert_eq(metas[#metas].generation, 4, "meta tagged with generation 4")
   local keys = vim.tbl_keys(metas[#metas])
   table.sort(keys)
-  assert_eq(table.concat(keys, ","), "buftype,generation,winid", "only what the GUI uses")
+  assert_eq(table.concat(keys, ","), "buftype,generation,winbar,winid", "only what the GUI uses")
+  assert_eq(metas[#metas].winbar, false, "winbar defaults to false")
+
+  -- Setting 'winbar' reports winbar=true so embedded browsers stay below it
+  reset_rpc_log()
+  vim.api.nvim_set_option_value("winbar", "test winbar", { win = split_win })
+  metas = metas_for(split_win)
+  assert_true(#metas >= 1 and metas[#metas].winbar == true, "OptionSet winbar reports winbar=true")
+  vim.api.nvim_set_option_value("winbar", "", { win = split_win })
 
   -- A plugin setting 'buftype' after showing the buffer is reported too
   reset_rpc_log()
@@ -955,13 +963,17 @@ run_test("8. Browser proxy buffer switching, hide/reattach & commands (FR-2)", f
   local proxy_buf = vim.api.nvim_win_get_buf(orig_win)
   assert_true(proxy_buf ~= orig_buf, "proxy buffer created instead of overwriting orig_buf")
   assert_eq(vim.bo[proxy_buf].filetype, "vima-browser", "proxy filetype set")
+  assert_eq(vim.bo[proxy_buf].buftype, "nowrite", "proxy buftype is nowrite")
+  assert_eq(vim.b[proxy_buf].snacks_main, true, "proxy buffer marked as snacks_main")
   assert_eq(browser.get_by_buf(proxy_buf), bid1, "get_by_buf returns bid1")
   assert_eq(#browser.list(), 1, "browser.list has 1 entry")
 
-  -- 2) Switching to another buffer in the same window hides the WebView automatically
+  -- 2) Pressing <C-o> jumps back to orig_buf and hides the WebView automatically
   reset_rpc_log()
-  vim.api.nvim_win_set_buf(orig_win, orig_buf)
+  local co = vim.api.nvim_replace_termcodes("<C-o>", true, false, true)
+  vim.cmd.normal({ args = { co }, bang = true })
   flush_scheduled()
+  assert_eq(vim.api.nvim_win_get_buf(orig_win), orig_buf, "<C-o> returned to orig_buf")
   reqs = find_requests("vima_browser_cmd")
   assert_eq(#reqs, 1, "switching away emits exactly one hide")
   assert_eq(reqs[1].args[1].op, "hide", "op == hide")
@@ -1038,6 +1050,429 @@ run_test("8. Browser proxy buffer switching, hide/reattach & commands (FR-2)", f
   )
   vim.cmd("VimaBrowserClose")
 
+  -- 7) Direct browser.open({ mode = "pane", winid = cur }) (e.g. vim.ui.open / gx) also uses a proxy buffer
+  vim.cmd("silent! only!")
+  vim.api.nvim_win_set_buf(0, orig_buf)
+  reset_rpc_log()
+  local cur_win = vim.api.nvim_get_current_win()
+  local bid_direct, err_direct = browser.open({
+    url = "https://direct-pane.example",
+    mode = "pane",
+    winid = cur_win,
+  })
+  assert_eq(err_direct, nil, "direct pane open succeeds")
+  assert_true(bid_direct ~= nil, "direct pane open returns id")
+  local direct_buf = vim.api.nvim_win_get_buf(cur_win)
+  assert_true(direct_buf ~= orig_buf, "direct pane open creates proxy buffer")
+  assert_eq(vim.bo[direct_buf].buftype, "nowrite", "direct proxy buffer has buftype=nowrite")
+  assert_eq(vim.b[direct_buf].snacks_main, true, "direct proxy buffer sets snacks_main")
+  reset_rpc_log()
+  vim.cmd.normal({ args = { co }, bang = true })
+  flush_scheduled()
+  assert_eq(vim.api.nvim_win_get_buf(cur_win), orig_buf, "<C-o> recovers from direct pane open")
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "direct pane hides on <C-o>")
+  assert_eq(reqs[1].args[1].op, "hide", "op == hide")
+  browser.close(bid_direct)
+
+  vim.cmd("silent! only!")
+  request_handler = nil
+end)
+
+--------------------------------------------------------------------------------
+-- Test 9: Focus tracking, history state, blur/scroll/zoom APIs, no default keymaps
+--------------------------------------------------------------------------------
+run_test("9. Browser focus/history state, blur, scroll & zoom APIs (FR-2)", function()
+  local vima = require("vima")
+  local browser = vima.browser
+
+  local next_bid = 900
+  request_handler = function(_chan, method, args)
+    if method == "vima_browser_cmd" then
+      local payload = args[1]
+      if payload.op == "open" then
+        next_bid = next_bid + 1
+        return { ok = true, id = next_bid }
+      end
+      return { ok = true }
+    end
+    return { ok = true }
+  end
+
+  local gen = 40
+  vima._attach(101, gen, { browser_allowed = true })
+  vim.cmd("silent! only!")
+  vim.api.nvim_win_set_buf(0, vim.api.nvim_create_buf(true, false))
+
+  local bid1 = assert(browser.open({ url = "https://one.example", layout = "pane" }))
+  local buf1 = vim.api.nvim_get_current_buf()
+  vim.cmd("vsplit")
+  local bid2 = assert(browser.open({ url = "https://two.example", layout = "pane" }))
+  local buf2 = vim.api.nvim_get_current_buf()
+  flush_scheduled()
+
+  -- No default <CR> keymap on proxy buffers
+  local cr_map = vim.api.nvim_buf_call(buf1, function()
+    return vim.fn.maparg("<CR>", "n", false, true)
+  end)
+  assert_true(vim.tbl_isempty(cr_map), "proxy buffer has no <CR> keymap")
+  for _, line in ipairs(vim.api.nvim_buf_get_lines(buf1, 0, -1, false)) do
+    assert_false(line:find("<CR>", 1, true), "help text does not advertise <CR>")
+  end
+
+  -- Initial state
+  assert_eq(browser.focused(), nil, "nothing focused initially")
+  assert_false(browser.is_focused(), "is_focused() false initially")
+  local info = browser.get(bid1)
+  assert_eq(info.id, bid1, "get returns id")
+  assert_eq(info.url, "https://one.example", "get returns url")
+  assert_eq(info.focused, false, "get.focused false")
+  assert_eq(info.can_go_back, false, "can_go_back false")
+  assert_eq(info.can_go_forward, false, "can_go_forward false")
+  assert_eq(info.zoom, 1.0, "zoom defaults to 1.0")
+  assert_eq(info.bufnr, buf1, "get returns bufnr")
+  assert_eq(browser.get(12345), nil, "get unknown id returns nil")
+  info.url = "mutated"
+  assert_eq(browser.get(bid1).url, "https://one.example", "get returns defensive copy")
+  assert_eq(vim.b[buf1].vima_browser_focused, false, "buffer var false initially")
+
+  -- focus_changed: bid1 gains focus
+  local seq = 0
+  local function emit(ev)
+    seq = seq + 1
+    ev.generation = gen
+    ev.seq = seq
+    return browser._on_event(ev)
+  end
+  local focus_events = {}
+  local au_focus = vim.api.nvim_create_autocmd("User", {
+    pattern = "VimaBrowserFocusChanged",
+    callback = function(a)
+      focus_events[#focus_events + 1] = a.data
+    end,
+  })
+  assert_true(emit({ browser_id = bid1, event = "focus_changed", focused = true }))
+  assert_eq(browser.focused(), bid1, "bid1 focused")
+  assert_true(browser.is_focused(), "is_focused() true")
+  assert_true(browser.is_focused(bid1), "is_focused(bid1) true")
+  assert_false(browser.is_focused(bid2), "is_focused(bid2) false")
+  assert_eq(browser.get(bid1).focused, true, "get(bid1).focused true")
+  assert_eq(vim.b[buf1].vima_browser_focused, true, "buf1 var true")
+
+  -- Switch focus to bid2 (nested data form)
+  assert_true(emit({ browser_id = bid2, event = "focus_changed", data = { focused = true } }))
+  assert_eq(browser.focused(), bid2, "bid2 focused")
+  assert_eq(browser.get(bid1).focused, false, "bid1 no longer focused")
+  assert_eq(vim.b[buf1].vima_browser_focused, false, "buf1 var cleared")
+  assert_eq(vim.b[buf2].vima_browser_focused, true, "buf2 var true")
+  local listed = browser.list()
+  assert_eq(#listed, 2, "two browsers listed")
+  for _, item in ipairs(listed) do
+    assert_eq(item.focused, item.id == bid2, "list focused flag")
+    assert_true(item.zoom ~= nil and item.can_go_back ~= nil and item.can_go_forward ~= nil, "list has extra fields")
+  end
+
+  -- bid2 loses focus
+  assert_true(emit({ browser_id = bid2, event = "focus_changed", focused = false }))
+  assert_eq(browser.focused(), nil, "nothing focused after blur event")
+  assert_eq(vim.b[buf2].vima_browser_focused, false, "buf2 var cleared")
+  flush_scheduled()
+  assert_eq(#focus_events, 3, "three VimaBrowserFocusChanged autocmds")
+  vim.api.nvim_del_autocmd(au_focus)
+
+  -- history_changed
+  local hist_events = {}
+  local au_hist = vim.api.nvim_create_autocmd("User", {
+    pattern = "VimaBrowserHistoryChanged",
+    callback = function(a)
+      hist_events[#hist_events + 1] = a.data
+    end,
+  })
+  assert_true(emit({ browser_id = bid1, event = "history_changed", can_go_back = true, can_go_forward = false }))
+  assert_eq(browser.get(bid1).can_go_back, true, "can_go_back updated")
+  assert_eq(browser.get(bid1).can_go_forward, false, "can_go_forward updated")
+  assert_true(emit({ browser_id = bid1, event = "history_changed", data = { can_go_back = false, can_go_forward = true } }))
+  assert_eq(browser.get(bid1).can_go_back, false, "nested can_go_back")
+  assert_eq(browser.get(bid1).can_go_forward, true, "nested can_go_forward")
+  flush_scheduled()
+  assert_eq(#hist_events, 2, "VimaBrowserHistoryChanged fired twice")
+  assert_eq(hist_events[1].browser_id, bid1, "history autocmd carries browser_id")
+  vim.api.nvim_del_autocmd(au_hist)
+
+  -- blur()
+  emit({ browser_id = bid1, event = "focus_changed", focused = true })
+  reset_rpc_log()
+  local ok, err = browser.blur()
+  assert_true(ok, "blur ok")
+  assert_eq(err, nil, "blur no error")
+  local reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "one blur request")
+  assert_eq(reqs[1].args[1].op, "blur", "op == blur")
+  assert_eq(reqs[1].args[1].id, nil, "blur has no id")
+  assert_eq(browser.focused(), nil, "blur clears focused_id")
+  assert_eq(browser.get(bid1).focused, false, "blur clears entry.focused")
+  assert_eq(vim.b[buf1].vima_browser_focused, false, "blur clears buffer var")
+
+  -- scroll()
+  reset_rpc_log()
+  assert_true(browser.scroll(bid1, { dy = 3 }), "scroll ok")
+  assert_true(browser.scroll(bid1, { to = "top" }), "scroll to top ok")
+  assert_true(browser.scroll(bid1, { to = "bottom" }), "scroll to bottom ok")
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 3, "three scroll requests")
+  assert_eq(reqs[1].args[1].op, "scroll", "op == scroll")
+  assert_eq(reqs[1].args[1].id, bid1, "scroll id")
+  assert_eq(reqs[1].args[1].opts.dy, 3, "scroll dy")
+  assert_eq(reqs[1].args[1].opts.dx, nil, "scroll dx nil")
+  assert_eq(reqs[2].args[1].opts.to, "top", "scroll to top")
+  assert_eq(reqs[3].args[1].opts.to, "bottom", "scroll to bottom")
+  reset_rpc_log()
+  local sok, serr = browser.scroll(bid1, {})
+  assert_false(sok, "scroll without dx/dy rejected")
+  assert_true(type(serr) == "string", "scroll error message")
+  assert_false(browser.scroll(bid1, { dx = 0, dy = 0 }), "zero scroll rejected")
+  assert_false(browser.scroll(bid1, { dy = "x" }), "non-number scroll rejected")
+  assert_false(browser.scroll(bid1, { to = "middle" }), "invalid scroll to rejected")
+  assert_false(browser.scroll(bid1, { to = "top", dy = 1 }), "combining to with dy rejected")
+  assert_false(browser.scroll(nil, { dy = 1 }), "scroll requires id")
+  assert_false(browser.scroll(bid1, nil), "scroll requires opts")
+  assert_eq(#find_requests("vima_browser_cmd"), 0, "invalid scrolls send no RPC")
+
+  -- zoom
+  reset_rpc_log()
+  assert_true(browser.set_zoom(bid1, 1.5), "set_zoom ok")
+  assert_eq(browser.get(bid1).zoom, 1.5, "zoom updated")
+  assert_true(browser.zoom(bid1, 0.25), "zoom delta ok")
+  assert_eq(browser.get(bid1).zoom, 1.75, "zoom incremented")
+  assert_true(browser.set_zoom(bid1, 10), "set_zoom clamps high")
+  assert_eq(browser.get(bid1).zoom, 5.0, "clamped to 5.0")
+  assert_true(browser.set_zoom(bid1, 0.01), "set_zoom clamps low")
+  assert_eq(browser.get(bid1).zoom, 0.25, "clamped to 0.25")
+  assert_true(browser.zoom(bid1, -1), "zoom below min clamps")
+  assert_eq(browser.get(bid1).zoom, 0.25, "still 0.25")
+  assert_true(browser.reset_zoom(bid1), "reset_zoom ok")
+  assert_eq(browser.get(bid1).zoom, 1.0, "zoom reset")
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 6, "six set_zoom requests")
+  for _, r in ipairs(reqs) do
+    assert_eq(r.args[1].op, "set_zoom", "op == set_zoom")
+  end
+  assert_eq(reqs[1].args[1].opts.factor, 1.5, "factor 1.5")
+  assert_eq(reqs[3].args[1].opts.factor, 5.0, "factor clamped 5.0")
+  assert_eq(reqs[4].args[1].opts.factor, 0.25, "factor clamped 0.25")
+  assert_eq(reqs[6].args[1].opts.factor, 1.0, "factor reset 1.0")
+  reset_rpc_log()
+  assert_false(browser.set_zoom(bid1, 0), "zero zoom rejected")
+  assert_false(browser.set_zoom(bid1, -1), "negative zoom rejected")
+  assert_false(browser.set_zoom(bid1, math.huge), "infinite zoom rejected")
+  assert_false(browser.zoom(bid1, "x"), "non-number delta rejected")
+  assert_false(browser.zoom(nil, 1), "zoom requires id")
+  assert_eq(#find_requests("vima_browser_cmd"), 0, "invalid zoom sends no RPC")
+
+  -- hide / close clear focus
+  emit({ browser_id = bid2, event = "focus_changed", focused = true })
+  assert_eq(browser.focused(), bid2, "bid2 focused again")
+  assert_true(browser.hide(bid2), "hide ok")
+  assert_eq(browser.focused(), nil, "hide clears focus")
+  assert_eq(browser.get(bid2).focused, false, "hide clears entry.focused")
+  emit({ browser_id = bid1, event = "focus_changed", focused = true })
+  assert_true(browser.close(bid1), "close ok")
+  assert_eq(browser.focused(), nil, "close clears focus")
+  assert_eq(browser.get(bid1), nil, "closed browser gone")
+
+  -- closed event clears focus
+  emit({ browser_id = bid2, event = "focus_changed", focused = true })
+  emit({ browser_id = bid2, event = "closed" })
+  assert_eq(browser.focused(), nil, "closed event clears focus")
+
+  -- generation change resets focus
+  local bid3 = assert(browser.open({ url = "https://three.example" }))
+  emit({ browser_id = bid3, event = "focus_changed", focused = true })
+  assert_eq(browser.focused(), bid3, "bid3 focused")
+  vima._attach(102, gen + 1, { browser_allowed = true })
+  assert_eq(browser.focused(), nil, "generation change resets focus")
+  flush_scheduled()
+
+  vim.cmd("silent! only!")
+  request_handler = nil
+end)
+
+--------------------------------------------------------------------------------
+-- Test 10: Vimium-style link hints label generation, filtering & activation
+--------------------------------------------------------------------------------
+run_test("10. Browser link hints labels, picker filtering, activation & custom actions", function()
+  local vima = require("vima")
+  local browser = require("vima.browser")
+
+  -- Prefix-free property across 1-char and 2-char label sets
+  for _, n in ipairs({ 1, 5, 26, 40, 100, 200 }) do
+    local labels = browser._generate_hint_labels(n)
+    assert_eq(#labels, n, "label count matches " .. n)
+    local seen = {}
+    for _, l in ipairs(labels) do
+      assert_true(not seen[l], "unique label " .. l)
+      seen[l] = true
+    end
+    for i = 1, #labels do
+      for j = 1, #labels do
+        if i ~= j then
+          assert_false(vim.startswith(labels[j], labels[i]), labels[i] .. " must not prefix " .. labels[j])
+        end
+      end
+    end
+  end
+  local small = browser._generate_hint_labels(4, "asdf")
+  assert_eq(table.concat(small, ","), "a,s,d,f", "custom single-char alphabet")
+  local two = browser._generate_hint_labels(6, "abc")
+  assert_eq(#two, 6, "6 prefix-free labels from 3-char alphabet")
+
+  local next_id = 500
+  request_handler = function(_chan, method, args)
+    if method == "vima_browser_cmd" then
+      local p = args[1]
+      if p.op == "open" then
+        next_id = next_id + 1
+        return { ok = true, id = next_id }
+      end
+      return { ok = true }
+    end
+    return nil
+  end
+
+  local gen = 50
+  vima._attach(105, gen, { browser_allowed = true })
+  vim.cmd("silent! only!")
+  vim.api.nvim_win_set_buf(0, vim.api.nvim_create_buf(true, false))
+
+  local bid = assert(browser.open({ url = "https://example.org", layout = "pane" }))
+  flush_scheduled()
+
+  -- Standalone browser rejects hints
+  local win_bid = assert(browser.open({ url = "https://example.org", mode = "window" }))
+  local ok_win, err_win = browser.hints(win_bid)
+  assert_false(ok_win, "hints rejected on standalone window browser")
+  assert_true(tostring(err_win):find("embedded", 1, true) ~= nil, "clear error message")
+
+  -- Mock vim.fn.getcharstr to simulate typing a 2-char hint label and activating a link vs input
+  local orig_getcharstr = vim.fn.getcharstr
+  local keys = {}
+  local key_idx = 0
+  vim.fn.getcharstr = function()
+    key_idx = key_idx + 1
+    return keys[key_idx] or "\27"
+  end
+
+  local items_json = vim.json.encode({
+    { i = 0, u = 0.1, v = 0.2, href = "https://example.org/a", tag = "a", editable = false, text = "Link A" },
+    { i = 1, u = 0.2, v = 0.3, href = vim.NIL, tag = "input", editable = true, text = "Search" },
+    { i = 2, u = 0.3, v = 0.4, href = "https://example.org/b", tag = "a", editable = false, text = "Link B" },
+  })
+
+  -- 1) Activate link: clears overlay, sends hints_activate, does NOT focus WebView
+  reset_rpc_log()
+  keys = { "a" }
+  key_idx = 0
+  assert_true(browser.hints(bid, { labels = "asd" }), "hints() starts collect")
+  local reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "hints_collect sent")
+  assert_eq(reqs[1].args[1].op, "hints_collect", "op == hints_collect")
+  local req_id = reqs[1].args[1].opts.req_id
+  reset_rpc_log()
+  assert_true(browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  }), "_on_hints_collected accepted")
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  local ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set,hints_activate", "overlay set, cleared, activated without focus")
+  assert_eq(#reqs[1].args[1].opts.badges, 3, "3 badges shown")
+  assert_eq(#reqs[2].args[1].opts.badges, 0, "overlay cleared")
+  assert_eq(reqs[3].args[1].opts.index, 0, "activated index 0")
+
+  -- 2) Activate editable input: also sends focus()
+  reset_rpc_log()
+  keys = { "s" }
+  key_idx = 0
+  assert_true(browser.hints(bid, { labels = "asd" }))
+  req_id = find_requests("vima_browser_cmd")[1].args[1].opts.req_id
+  reset_rpc_log()
+  browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  })
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set,hints_activate,focus", "editable input also focuses WebView")
+  assert_eq(reqs[3].args[1].opts.index, 1, "activated editable index 1")
+
+  -- 3) only_links + custom action: skips input, does NOT send hints_activate
+  reset_rpc_log()
+  keys = { "s" }
+  key_idx = 0
+  local custom_picked = nil
+  assert_true(browser.hints(bid, {
+    labels = "as",
+    only_links = true,
+    action = function(target)
+      custom_picked = target
+    end,
+  }))
+  req_id = find_requests("vima_browser_cmd")[1].args[1].opts.req_id
+  reset_rpc_log()
+  browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  })
+  flush_scheduled()
+  assert_true(custom_picked ~= nil, "custom action called")
+  assert_eq(custom_picked.href, "https://example.org/b", "only_links skipped input so 's' picked Link B")
+  reqs = find_requests("vima_browser_cmd")
+  ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set", "custom action only sets and clears overlay")
+
+  -- 4) Cancel with Esc clears overlay and sends no activate
+  reset_rpc_log()
+  keys = { "\27" }
+  key_idx = 0
+  assert_true(browser.hints(bid, { labels = "asd" }))
+  req_id = find_requests("vima_browser_cmd")[1].args[1].opts.req_id
+  reset_rpc_log()
+  browser._on_hints_collected({
+    generation = gen,
+    browser_id = bid,
+    req_id = req_id,
+    ok = true,
+    items_json = items_json,
+  })
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  ops = {}
+  for _, r in ipairs(reqs) do
+    ops[#ops + 1] = r.args[1].op
+  end
+  assert_eq(table.concat(ops, ","), "hints_set,hints_set", "Esc clears overlay without activating")
+
+  vim.fn.getcharstr = orig_getcharstr
   vim.cmd("silent! only!")
   request_handler = nil
 end)

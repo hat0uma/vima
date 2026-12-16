@@ -54,6 +54,10 @@ pub struct BrowserInstanceState {
     pub current_url: String,
     pub current_origin: Option<String>,
     pub doc_gen: u64,
+    pub focused: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub zoom_factor: f64,
     pub is_local_html: bool,
     pub allow_js: bool,
     pub allow_web_message: bool,
@@ -65,6 +69,23 @@ pub struct BrowserInstanceState {
     pub owner_generation: u64,
     pending_local_html: bool,
     anchor_resolved: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrollTarget {
+    Top,
+    Bottom,
+}
+
+/// One Link Hint badge rendered on the DirectComposition Overlay Layer over an
+/// embedded browser surface. Coordinates are normalized (`0.0..=1.0`) to the
+/// browser's viewport so they stay aligned across zoom levels and DPI scales.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserHintBadge {
+    pub u: f32,
+    pub v: f32,
+    pub label: String,
+    pub matched: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +100,7 @@ pub enum BrowserHostAction {
     Focus {
         id: BrowserId,
     },
+    Blur,
     Attach {
         id: BrowserId,
         mode: BrowserMode,
@@ -109,6 +131,19 @@ pub enum BrowserHostAction {
     GoForward {
         id: BrowserId,
     },
+    Scroll {
+        id: BrowserId,
+        dx: f32,
+        dy: f32,
+    },
+    ScrollTo {
+        id: BrowserId,
+        target: ScrollTarget,
+    },
+    SetZoom {
+        id: BrowserId,
+        factor: f64,
+    },
     EvalJs {
         id: BrowserId,
         eval_req_id: u64,
@@ -119,6 +154,20 @@ pub enum BrowserHostAction {
         id: BrowserId,
         doc_gen: u64,
         payload: String,
+    },
+    CollectHints {
+        id: BrowserId,
+        req_id: u64,
+        doc_gen: u64,
+    },
+    SetHints {
+        id: BrowserId,
+        badges: Vec<BrowserHintBadge>,
+    },
+    ActivateHint {
+        id: BrowserId,
+        index: u32,
+        doc_gen: u64,
     },
     UpdateBounds {
         id: BrowserId,
@@ -157,6 +206,7 @@ impl SequencedBrowserEvent {
                 BrowserEventKind::WebMessage { .. } => "web_message",
                 BrowserEventKind::Closed => "closed",
                 BrowserEventKind::FocusChanged { .. } => "focus_changed",
+                BrowserEventKind::HistoryChanged { .. } => "history_changed",
             },
         }
     }
@@ -201,6 +251,13 @@ impl SequencedBrowserEvent {
                 BrowserEventKind::FocusChanged { focused } => {
                     entries.push(("focused", (*focused).into()))
                 }
+                BrowserEventKind::HistoryChanged {
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    entries.push(("can_go_back", (*can_go_back).into()));
+                    entries.push(("can_go_forward", (*can_go_forward).into()));
+                }
             },
         }
         map(entries)
@@ -228,6 +285,35 @@ impl EvalResultForLua {
         ];
         if let Some(result) = &self.result {
             entries.push(("result", result.as_str().into()));
+        }
+        if let Some(error) = &self.error {
+            entries.push(("error", error.as_str().into()));
+        }
+        map(entries)
+    }
+}
+
+/// The table passed to `require('vima.browser')._on_hints_collected`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HintsCollectedForLua {
+    pub generation: u64,
+    pub browser_id: BrowserId,
+    pub req_id: u64,
+    pub ok: bool,
+    pub items_json: Option<String>,
+    pub error: Option<String>,
+}
+
+impl HintsCollectedForLua {
+    pub fn to_lua_payload(&self) -> Value {
+        let mut entries = vec![
+            ("generation", self.generation.into()),
+            ("browser_id", self.browser_id.0.into()),
+            ("req_id", self.req_id.into()),
+            ("ok", self.ok.into()),
+        ];
+        if let Some(items_json) = &self.items_json {
+            entries.push(("items_json", items_json.as_str().into()));
         }
         if let Some(error) = &self.error {
             entries.push(("error", error.as_str().into()));
@@ -387,6 +473,43 @@ fn number(v: &Value) -> Option<f32> {
         .or_else(|| v.as_i64().map(|i| i as f64))
         .map(|f| f as f32)
         .filter(|f| f.is_finite())
+}
+
+const MAX_HINT_BADGES: usize = 512;
+
+fn parse_hint_badges(v: &Value) -> Result<Vec<BrowserHintBadge>, String> {
+    match v {
+        Value::Nil => Ok(Vec::new()),
+        Value::Map(entries) if entries.is_empty() => Ok(Vec::new()),
+        Value::Array(items) => {
+            if items.len() > MAX_HINT_BADGES {
+                return Err(format!("too many hint badges (max {MAX_HINT_BADGES})"));
+            }
+            let mut badges = Vec::with_capacity(items.len());
+            for item in items {
+                let u = number(&item["u"])
+                    .ok_or("badge.u must be a finite number")?
+                    .clamp(0.0, 1.0);
+                let v = number(&item["v"])
+                    .ok_or("badge.v must be a finite number")?
+                    .clamp(0.0, 1.0);
+                let label = item["label"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 16)
+                    .ok_or("badge.label must be a non-empty string")?
+                    .to_owned();
+                let matched = item["matched"].as_u64().unwrap_or(0) as usize;
+                badges.push(BrowserHintBadge {
+                    u,
+                    v,
+                    label,
+                    matched,
+                });
+            }
+            Ok(badges)
+        }
+        _ => Err("badges must be an array".into()),
+    }
 }
 
 /// Bounds from Lua are in grid cells: `{ row, col, width, height }` (or
@@ -575,6 +698,12 @@ impl BrowserManager {
         if op == "open" {
             return self.open(opts);
         }
+        if op == "blur" {
+            for instance in self.instances.values_mut() {
+                instance.focused = false;
+            }
+            return Ok((ok_response(None), vec![BrowserHostAction::Blur]));
+        }
         let id = id.ok_or("browser id is required")?;
         let instance = self.instances.get(&id).ok_or("unknown browser id")?;
         if instance.lifecycle == BrowserLifecycle::Closed {
@@ -637,6 +766,10 @@ impl BrowserManager {
                 current_url: String::new(),
                 current_origin: None,
                 doc_gen: 0,
+                focused: false,
+                can_go_back: false,
+                can_go_forward: false,
+                zoom_factor: 1.0,
                 is_local_html: false,
                 allow_js: options.allow_js,
                 allow_web_message: options.allow_web_message,
@@ -682,6 +815,52 @@ impl BrowserManager {
                 let payload = opt_str(opts, "payload")?.ok_or("payload is required")?;
                 if payload.len() > MAX_WEB_MESSAGE_BYTES {
                     return Err("payload is too large".into());
+                }
+                Ok(())
+            }
+            "scroll" => {
+                if let Some(to) = opt_str(opts, "to")? {
+                    if !matches!(to.as_str(), "top" | "bottom") {
+                        return Err("scroll to must be 'top' or 'bottom'".into());
+                    }
+                    if !matches!(&opts["dx"], Value::Nil) || !matches!(&opts["dy"], Value::Nil) {
+                        return Err("scroll cannot combine 'to' with dx/dy".into());
+                    }
+                    return Ok(());
+                }
+                let dx = number(&opts["dx"]).unwrap_or(0.0);
+                let dy = number(&opts["dy"]).unwrap_or(0.0);
+                if dx == 0.0 && dy == 0.0 {
+                    return Err("scroll requires non-zero dx or dy".into());
+                }
+                Ok(())
+            }
+            "set_zoom" => {
+                let factor = opts["factor"]
+                    .as_f64()
+                    .or_else(|| opts["factor"].as_i64().map(|i| i as f64))
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .ok_or("factor must be a positive number")?;
+                let _ = factor;
+                Ok(())
+            }
+            "hints_collect" => {
+                if opts["req_id"].as_u64().is_none() {
+                    return Err("req_id must be a non-negative integer".into());
+                }
+                Ok(())
+            }
+            "hints_set" => {
+                let _ = parse_hint_badges(&opts["badges"])?;
+                Ok(())
+            }
+            "hints_activate" => {
+                if opts["index"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .is_none()
+                {
+                    return Err("index must be a non-negative integer".into());
                 }
                 Ok(())
             }
@@ -741,6 +920,7 @@ impl BrowserManager {
                 instance.previous_mode = Some(instance.mode);
                 instance.mode = BrowserMode::Hidden;
                 instance.bounds = None;
+                instance.focused = false;
                 instance.anchor_resolved = false;
                 BrowserHostAction::Hide { id }
             }
@@ -759,6 +939,35 @@ impl BrowserManager {
             "reload" => BrowserHostAction::Reload { id },
             "go_back" => BrowserHostAction::GoBack { id },
             "go_forward" => BrowserHostAction::GoForward { id },
+            "scroll" => {
+                if let Some(to) = opt_str(opts, "to")? {
+                    let target = match to.as_str() {
+                        "top" => ScrollTarget::Top,
+                        "bottom" => ScrollTarget::Bottom,
+                        _ => return Err("scroll to must be 'top' or 'bottom'".into()),
+                    };
+                    if !matches!(&opts["dx"], Value::Nil) || !matches!(&opts["dy"], Value::Nil) {
+                        return Err("scroll cannot combine 'to' with dx/dy".into());
+                    }
+                    BrowserHostAction::ScrollTo { id, target }
+                } else {
+                    BrowserHostAction::Scroll {
+                        id,
+                        dx: number(&opts["dx"]).unwrap_or(0.0),
+                        dy: number(&opts["dy"]).unwrap_or(0.0),
+                    }
+                }
+            }
+            "set_zoom" => {
+                let factor = opts["factor"]
+                    .as_f64()
+                    .or_else(|| opts["factor"].as_i64().map(|i| i as f64))
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .ok_or("factor must be a positive number")?
+                    .clamp(0.25, 5.0);
+                instance.zoom_factor = factor;
+                BrowserHostAction::SetZoom { id, factor }
+            }
             "eval_js" => {
                 if !is_js_allowed(instance, config) {
                     return Err("eval_js is not allowed for this page".into());
@@ -781,6 +990,25 @@ impl BrowserManager {
                     payload: opt_str(opts, "payload")?.ok_or("payload is required")?,
                 }
             }
+            "hints_collect" => BrowserHostAction::CollectHints {
+                id,
+                req_id: opts["req_id"]
+                    .as_u64()
+                    .ok_or("req_id must be a non-negative integer")?,
+                doc_gen: instance.doc_gen,
+            },
+            "hints_set" => BrowserHostAction::SetHints {
+                id,
+                badges: parse_hint_badges(&opts["badges"])?,
+            },
+            "hints_activate" => BrowserHostAction::ActivateHint {
+                id,
+                index: opts["index"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("index must be a non-negative integer")?,
+                doc_gen: instance.doc_gen,
+            },
             other => return Err(format!("unknown browser op '{other}'")),
         }])
     }
@@ -898,6 +1126,13 @@ impl BrowserManager {
         if let BrowserEventKind::NavigationStarting { url } = &kind {
             self.on_navigation_starting(id, url);
         }
+        if let BrowserEventKind::FocusChanged { focused: true } = &kind {
+            for (&other_id, other) in &mut self.instances {
+                if other_id != id {
+                    other.focused = false;
+                }
+            }
+        }
         let instance = self.instances.get_mut(&id)?;
         match &kind {
             BrowserEventKind::NavigationStarting { .. } => {}
@@ -916,13 +1151,23 @@ impl BrowserManager {
             }
             BrowserEventKind::Closed => {
                 instance.lifecycle = BrowserLifecycle::Closed;
+                instance.focused = false;
                 instance.pending_ops.clear();
                 if std::mem::replace(&mut instance.closed_emitted, true) {
                     return None;
                 }
             }
-            BrowserEventKind::NavigationCompleted { .. }
-            | BrowserEventKind::FocusChanged { .. } => {}
+            BrowserEventKind::FocusChanged { focused } => {
+                instance.focused = *focused;
+            }
+            BrowserEventKind::HistoryChanged {
+                can_go_back,
+                can_go_forward,
+            } => {
+                instance.can_go_back = *can_go_back;
+                instance.can_go_forward = *can_go_forward;
+            }
+            BrowserEventKind::NavigationCompleted { .. } => {}
         }
         if !self.is_linked(id) {
             return None;
@@ -953,6 +1198,33 @@ impl BrowserManager {
             eval_req_id,
             ok,
             result: if ok { result } else { None },
+            error,
+        })
+    }
+
+    /// Link hint collection results from an outdated document are dropped.
+    pub fn on_host_hints_collected(
+        &mut self,
+        id: BrowserId,
+        req_id: u64,
+        doc_gen: u64,
+        ok: bool,
+        items_json: Option<String>,
+        error: Option<String>,
+    ) -> Option<HintsCollectedForLua> {
+        let instance = self.instances.get(&id)?;
+        if instance.lifecycle == BrowserLifecycle::Closed
+            || doc_gen != instance.doc_gen
+            || !self.is_linked(id)
+        {
+            return None;
+        }
+        Some(HintsCollectedForLua {
+            generation: self.active_generation,
+            browser_id: id,
+            req_id,
+            ok,
+            items_json: if ok { items_json } else { None },
             error,
         })
     }
@@ -1848,5 +2120,161 @@ mod tests {
             [BrowserHostAction::Detach { id }]
         );
         assert_eq!(m.instance(id).unwrap().mode, BrowserMode::Window);
+    }
+
+    #[test]
+    fn blur_scroll_zoom_and_history_state() {
+        let mut m = manager();
+        let a = open(&mut m, vec![]);
+        let b = open(&mut m, vec![]);
+        m.on_host_ready(a);
+        m.on_host_ready(b);
+
+        // Focus tracking switches cleanly between instances and clears on blur.
+        m.on_host_event(a, BrowserEventKind::FocusChanged { focused: true });
+        assert!(m.instance(a).unwrap().focused);
+        assert!(!m.instance(b).unwrap().focused);
+        m.on_host_event(b, BrowserEventKind::FocusChanged { focused: true });
+        assert!(!m.instance(a).unwrap().focused);
+        assert!(m.instance(b).unwrap().focused);
+        let (res, actions) = m.handle_lua_command(1, "blur", None, &Value::Nil);
+        assert_eq!(res["ok"], Value::from(true));
+        assert_eq!(actions, [BrowserHostAction::Blur]);
+        assert!(!m.instance(b).unwrap().focused);
+
+        // Scroll validates non-zero delta and forwards dx/dy.
+        assert!(err(&mut m, "scroll", Some(a), vec![]).contains("non-zero"));
+        assert_eq!(
+            ok(
+                &mut m,
+                "scroll",
+                a,
+                vec![("dx", 1.5.into()), ("dy", (-3.0).into())]
+            ),
+            [BrowserHostAction::Scroll {
+                id: a,
+                dx: 1.5,
+                dy: -3.0,
+            }]
+        );
+        assert_eq!(
+            ok(&mut m, "scroll", a, vec![("to", "top".into())]),
+            [BrowserHostAction::ScrollTo {
+                id: a,
+                target: ScrollTarget::Top,
+            }]
+        );
+        assert_eq!(
+            ok(&mut m, "scroll", a, vec![("to", "bottom".into())]),
+            [BrowserHostAction::ScrollTo {
+                id: a,
+                target: ScrollTarget::Bottom,
+            }]
+        );
+        assert!(err(&mut m, "scroll", Some(a), vec![("to", "middle".into())]).contains("top"));
+        assert!(
+            err(
+                &mut m,
+                "scroll",
+                Some(a),
+                vec![("to", "top".into()), ("dy", 1.0.into())]
+            )
+            .contains("combine")
+        );
+
+        // SetZoom validates positive factor and clamps to [0.25, 5.0].
+        assert!(
+            err(&mut m, "set_zoom", Some(a), vec![("factor", 0.0.into())]).contains("positive")
+        );
+        assert_eq!(
+            ok(&mut m, "set_zoom", a, vec![("factor", 10.0.into())]),
+            [BrowserHostAction::SetZoom { id: a, factor: 5.0 }]
+        );
+        assert_eq!(m.instance(a).unwrap().zoom_factor, 5.0);
+        assert_eq!(
+            ok(&mut m, "set_zoom", a, vec![("factor", 0.1.into())]),
+            [BrowserHostAction::SetZoom {
+                id: a,
+                factor: 0.25
+            }]
+        );
+        assert_eq!(m.instance(a).unwrap().zoom_factor, 0.25);
+
+        // HistoryChanged updates instance state and serializes for Lua.
+        let ev = m
+            .on_host_event(
+                a,
+                BrowserEventKind::HistoryChanged {
+                    can_go_back: true,
+                    can_go_forward: false,
+                },
+            )
+            .unwrap();
+        assert!(m.instance(a).unwrap().can_go_back);
+        assert!(!m.instance(a).unwrap().can_go_forward);
+        let payload = ev.to_lua_payload();
+        assert_eq!(payload["event"], Value::from("history_changed"));
+        assert_eq!(payload["can_go_back"], Value::from(true));
+        assert_eq!(payload["can_go_forward"], Value::from(false));
+
+        // Link hints work even when allow_js = false on external origins.
+        navigate(&mut m, a, "https://example.org/docs");
+        let doc_gen = m.instance(a).unwrap().doc_gen;
+        assert_eq!(
+            ok(&mut m, "hints_collect", a, vec![("req_id", 7u64.into())]),
+            [BrowserHostAction::CollectHints {
+                id: a,
+                req_id: 7,
+                doc_gen,
+            }]
+        );
+        let collected = m
+            .on_host_hints_collected(a, 7, doc_gen, true, Some("[]".into()), None)
+            .unwrap();
+        assert_eq!(collected.to_lua_payload()["items_json"], Value::from("[]"));
+        assert!(
+            m.on_host_hints_collected(a, 7, doc_gen - 1, true, Some("[]".into()), None)
+                .is_none()
+        );
+        assert_eq!(
+            ok(
+                &mut m,
+                "hints_set",
+                a,
+                vec![(
+                    "badges",
+                    Value::Array(vec![opts(vec![
+                        ("u", 0.25.into()),
+                        ("v", 0.5.into()),
+                        ("label", "as".into()),
+                        ("matched", 1u64.into()),
+                    ])])
+                )]
+            ),
+            [BrowserHostAction::SetHints {
+                id: a,
+                badges: vec![BrowserHintBadge {
+                    u: 0.25,
+                    v: 0.5,
+                    label: "as".into(),
+                    matched: 1,
+                }],
+            }]
+        );
+        assert_eq!(
+            ok(&mut m, "hints_set", a, vec![("badges", Value::Map(vec![]))]),
+            [BrowserHostAction::SetHints {
+                id: a,
+                badges: vec![],
+            }]
+        );
+        assert_eq!(
+            ok(&mut m, "hints_activate", a, vec![("index", 3u64.into())]),
+            [BrowserHostAction::ActivateHint {
+                id: a,
+                index: 3,
+                doc_gen,
+            }]
+        );
     }
 }

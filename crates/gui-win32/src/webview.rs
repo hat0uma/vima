@@ -24,7 +24,7 @@ use crate::{
     input::{self, MouseEvent},
 };
 use gui_core::{
-    browser::BrowserHostAction,
+    browser::{BrowserHostAction, ScrollTarget},
     session::{RenderSnapshot, UiToCoreCommand as Command},
 };
 use gui_platform::*;
@@ -102,6 +102,7 @@ impl Shared {
 struct Tokens {
     navigation_starting: i64,
     navigation_completed: i64,
+    new_window_requested: i64,
     source_changed: i64,
     history_changed: i64,
     title_changed: i64,
@@ -124,6 +125,7 @@ impl Live {
             let w = &self.webview;
             let _ = w.remove_NavigationStarting(t.navigation_starting);
             let _ = w.remove_NavigationCompleted(t.navigation_completed);
+            let _ = w.remove_NewWindowRequested(t.new_window_requested);
             let _ = w.remove_SourceChanged(t.source_changed);
             let _ = w.remove_HistoryChanged(t.history_changed);
             let _ = w.remove_DocumentTitleChanged(t.title_changed);
@@ -214,6 +216,92 @@ fn read_string(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
     let mut value = PWSTR::null();
     get(&mut value)?;
     Ok(take_pwstr(value))
+}
+
+/// Host-owned fixed script that collects visible clickable elements in the
+/// viewport without modifying the DOM (safe under strict CSP and `allow_js=false`).
+fn build_collect_hints_script(doc_gen: u64) -> String {
+    format!(
+        r#"((docGen)=>{{
+const vw=window.innerWidth||document.documentElement.clientWidth||1;
+const vh=window.innerHeight||document.documentElement.clientHeight||1;
+const sel='a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[contenteditable]:not([contenteditable="false"]),[onclick],[tabindex]:not([tabindex="-1"])';
+const seen=new Set();
+const raw=[];
+const walk=(root)=>{{
+  let nodes;
+  try{{nodes=root.querySelectorAll(sel);}}catch(_){{return;}}
+  for(const el of nodes){{if(!seen.has(el)){{seen.add(el);raw.push(el);}}}}
+  let all;
+  try{{all=root.querySelectorAll('*');}}catch(_){{return;}}
+  for(const el of all){{if(el.shadowRoot)walk(el.shadowRoot);}}
+}};
+walk(document);
+const isEdit=(el)=>{{
+  const tag=(el.tagName||'').toUpperCase();
+  if(tag==='TEXTAREA'||tag==='SELECT'||el.isContentEditable)return true;
+  if(tag==='INPUT'){{
+    const t=(el.type||'text').toLowerCase();
+    return !['button','submit','reset','checkbox','radio','image','file'].includes(t);
+  }}
+  return false;
+}};
+const picked=[];
+for(const el of raw){{
+  if(el.disabled||el.getAttribute('aria-disabled')==='true')continue;
+  const st=getComputedStyle(el);
+  if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0||st.pointerEvents==='none')continue;
+  const rects=el.getClientRects();
+  let rect=null;
+  for(const r of rects){{
+    if(r.width>=2&&r.height>=2&&r.right>0&&r.bottom>0&&r.left<vw&&r.top<vh){{rect=r;break;}}
+  }}
+  if(!rect)continue;
+  const cx=Math.min(vw-1,Math.max(0,(Math.max(0,rect.left)+Math.min(vw,rect.right))/2));
+  const cy=Math.min(vh-1,Math.max(0,(Math.max(0,rect.top)+Math.min(vh,rect.bottom))/2));
+  const hit=document.elementFromPoint(cx,cy);
+  if(hit&&hit!==el&&!el.contains(hit)&&!hit.contains(el)){{
+    const rn=el.getRootNode&&el.getRootNode();
+    if(!rn||!rn.host||!hit.contains(rn.host))continue;
+  }}
+  const left=Math.min(vw-1,Math.max(0,rect.left));
+  const top=Math.min(vh-1,Math.max(0,rect.top));
+  const anchor=el.href?el:(el.closest?el.closest('a[href]'):null);
+  picked.push({{
+    el,left,top,u:left/vw,v:top/vh,
+    href:anchor&&anchor.href?anchor.href:null,
+    tag:(el.tagName||'').toLowerCase(),
+    editable:isEdit(el),
+    text:((el.innerText||el.getAttribute('aria-label')||el.getAttribute('title')||el.value||'').replace(/\s+/g,' ').trim()).slice(0,60)
+  }});
+}}
+picked.sort((a,b)=>(Math.abs(a.top-b.top)>6?a.top-b.top:a.left-b.left));
+const dedup=[];
+for(const item of picked){{
+  if(!dedup.some((p)=>Math.abs(p.left-item.left)<5&&Math.abs(p.top-item.top)<5))dedup.push(item);
+  if(dedup.length>=250)break;
+}}
+window.__vimaHintTargets={{gen:docGen,els:dedup.map((d)=>d.el)}};
+return dedup.map((d,i)=>({{i,u:d.u,v:d.v,href:d.href,tag:d.tag,editable:d.editable,text:d.text}}));
+}})({doc_gen})"#
+    )
+}
+
+/// Host-owned fixed script that activates a previously collected hint target.
+fn build_activate_hint_script(doc_gen: u64, index: u32) -> String {
+    format!(
+        r#"((docGen,idx)=>{{
+const t=window.__vimaHintTargets;
+window.__vimaHintTargets=null;
+if(!t||t.gen!==docGen)return;
+const el=t.els[idx];
+if(!el||!el.isConnected)return;
+const tag=(el.tagName||'').toUpperCase();
+const editable=tag==='TEXTAREA'||tag==='SELECT'||el.isContentEditable||
+  (tag==='INPUT'&&!['button','submit','reset','checkbox','radio','image','file'].includes((el.type||'text').toLowerCase()));
+if(editable){{el.focus();}}else{{el.click();}}
+}})({doc_gen},{index})"#
+    )
 }
 fn physical(core: RectF, (sx, sy): (f32, f32)) -> RECT {
     RECT {
@@ -603,11 +691,6 @@ impl WebView2Host {
                 _ => {
                     let title = options.title.as_deref().unwrap_or("vima browser");
                     let (hwnd, target) = create_standalone(&shared, title, &dcomp)?;
-                    if hidden {
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        }
-                    }
                     Placement::Standalone { hwnd, target }
                 }
             };
@@ -645,7 +728,14 @@ impl WebView2Host {
             self.browsers.insert(id, browser);
             return self.fail_init(id, &message(&e));
         }
+        let show_standalone = (!hidden).then(|| browser.placement.standalone()).flatten();
         self.browsers.insert(id, browser);
+        if let Some(hwnd) = show_standalone {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
         match self.env {
             Environment::Idle => self.ensure_environment(),
             Environment::Pending => {}
@@ -708,11 +798,12 @@ impl WebView2Host {
             let b = self.browsers.get_mut(&id).unwrap();
             if b.hidden {
                 b.hidden = false;
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
                 apply_bounds(b)?;
                 self.commit()?;
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
             }
             return Ok(());
         }
@@ -743,6 +834,12 @@ impl WebView2Host {
             unsafe {
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }
+        }
+        // Show and activate only after `move_to` reparents the WebView2
+        // controller, so WM_SETFOCUS's MoveFocus does not raise the old parent.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
         }
         Ok(())
     }
@@ -926,26 +1023,45 @@ impl WebView2Host {
             | Reload { id }
             | GoBack { id }
             | GoForward { id }
+            | ScrollTo { id, .. }
+            | SetZoom { id, .. }
             | EvalJs { id, .. }
             | PostMessage { id, .. }
+            | CollectHints { id, .. }
+            | SetHints { id, .. }
+            | ActivateHint { id, .. }
             | Focus { id } => *id,
             _ => return,
         };
         let Some(b) = self.browsers.get_mut(&id) else {
-            if let EvalJs {
-                eval_req_id,
-                doc_gen,
-                ..
-            } = action
-            {
-                (self.sink)(Command::BrowserEvalResult {
-                    id,
+            match action {
+                EvalJs {
                     eval_req_id,
                     doc_gen,
-                    ok: false,
-                    result: None,
-                    error: Some("browser is closed".into()),
-                });
+                    ..
+                } => {
+                    (self.sink)(Command::BrowserEvalResult {
+                        id,
+                        eval_req_id,
+                        doc_gen,
+                        ok: false,
+                        result: None,
+                        error: Some("browser is closed".into()),
+                    });
+                }
+                CollectHints {
+                    req_id, doc_gen, ..
+                } => {
+                    (self.sink)(Command::BrowserHintsCollected {
+                        id,
+                        req_id,
+                        doc_gen,
+                        ok: false,
+                        items_json: None,
+                        error: Some("browser is closed".into()),
+                    });
+                }
+                _ => {}
             }
             return;
         };
@@ -954,6 +1070,7 @@ impl WebView2Host {
             return;
         };
         let webview = live.webview.clone();
+        let controller = live.controller.clone();
         let shared = b.shared.clone();
         let result = unsafe {
             match action {
@@ -973,6 +1090,20 @@ impl WebView2Host {
                 Reload { .. } => webview.Reload(),
                 GoBack { .. } => webview.GoBack(),
                 GoForward { .. } => webview.GoForward(),
+                ScrollTo { target, .. } => {
+                    // Host-owned fixed script: never exposes Lua input and works even while unfocused.
+                    let script = match target {
+                        ScrollTarget::Top => {
+                            "(()=>{const e=document.scrollingElement||document.documentElement||document.body;if(e&&e.scrollTo){e.scrollTo({top:0,behavior:'instant'});}else if(e){e.scrollTop=0;}window.scrollTo(0,0);})()"
+                        }
+                        ScrollTarget::Bottom => {
+                            "(()=>{const e=document.scrollingElement||document.documentElement||document.body;const h=Math.max(e?e.scrollHeight:0,document.body?document.body.scrollHeight:0,document.documentElement?document.documentElement.scrollHeight:0);if(e&&e.scrollTo){e.scrollTo({top:h,behavior:'instant'});}else if(e){e.scrollTop=h;}window.scrollTo(0,h);})()"
+                        }
+                    };
+                    let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    webview.ExecuteScript(&HSTRING::from(script), &handler)
+                }
+                SetZoom { factor, .. } => controller.SetZoomFactor(factor),
                 EvalJs {
                     eval_req_id,
                     doc_gen,
@@ -1021,6 +1152,51 @@ impl WebView2Host {
                     webview
                         .PostWebMessageAsJson(&payload)
                         .or_else(|_| webview.PostWebMessageAsString(&payload))
+                }
+                CollectHints {
+                    req_id, doc_gen, ..
+                } => {
+                    let sink = self.sink.clone();
+                    let reply =
+                        move |ok: bool, items_json: Option<String>, error: Option<String>| {
+                            sink(Command::BrowserHintsCollected {
+                                id,
+                                req_id,
+                                doc_gen,
+                                ok,
+                                items_json,
+                                error,
+                            })
+                        };
+                    if shared.doc_gen.get() != doc_gen {
+                        reply(false, None, Some("document changed".into()));
+                        return;
+                    }
+                    let script = build_collect_hints_script(doc_gen);
+                    let handler = ExecuteScriptCompletedHandler::create(Box::new({
+                        let reply = reply.clone();
+                        move |result, json| {
+                            match result {
+                                Ok(()) => reply(true, Some(json), None),
+                                Err(e) => reply(false, None, Some(message(&e))),
+                            }
+                            Ok(())
+                        }
+                    }));
+                    let started = webview.ExecuteScript(&HSTRING::from(script), &handler);
+                    if let Err(e) = &started {
+                        reply(false, None, Some(message(e)));
+                    }
+                    started
+                }
+                SetHints { .. } => Ok(()),
+                ActivateHint { index, doc_gen, .. } => {
+                    if shared.doc_gen.get() != doc_gen {
+                        return;
+                    }
+                    let script = build_activate_hint_script(doc_gen, index);
+                    let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    webview.ExecuteScript(&HSTRING::from(script), &handler)
                 }
                 _ => Ok(()),
             }
@@ -1076,6 +1252,59 @@ impl WebView2Host {
                     }
                 }
             }
+        }
+    }
+
+    fn blur_and_return_focus(&mut self) {
+        let Some(id) = self.focused else {
+            return;
+        };
+        let return_hwnd = self.browsers.get(&id).and_then(|b| match b.placement {
+            Placement::Embedded { hwnd, .. } => Some(hwnd),
+            Placement::Standalone { .. } => None,
+        });
+        self.set_focus(id, false);
+        if let Some(hwnd) = return_hwnd {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+
+    fn scroll(&self, id: BrowserId, dx: f32, dy: f32) {
+        let Some(b) = self.browsers.get(&id) else {
+            return;
+        };
+        if b.hidden || b.live.is_none() {
+            return;
+        }
+        let rect = match &b.placement {
+            Placement::Embedded { .. } => b.rect,
+            Placement::Standalone { hwnd, .. } => Some(client_rect(*hwnd)),
+        };
+        let Some(r) = rect.filter(|r| r.right > r.left && r.bottom > r.top) else {
+            return;
+        };
+        let cx = (r.right - r.left) as f32 / 2.;
+        let cy = (r.bottom - r.top) as f32 / 2.;
+        if dy != 0. {
+            // Positive dy scrolls down, which is negative Win32 wheel delta.
+            self.send_mouse(
+                id,
+                COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL,
+                wheel_data(-dy),
+                cx,
+                cy,
+            );
+        }
+        if dx != 0. {
+            self.send_mouse(
+                id,
+                COREWEBVIEW2_MOUSE_EVENT_KIND_HORIZONTAL_WHEEL,
+                wheel_data(dx),
+                cx,
+                cy,
+            );
         }
     }
 
@@ -1171,6 +1400,8 @@ impl BrowserHostBridge for WebView2Host {
                 self.update_bounds(id, bounds, windows)
             }
             BrowserHostAction::Focus { id } => self.focus(id),
+            BrowserHostAction::Blur => self.blur_and_return_focus(),
+            BrowserHostAction::Scroll { id, dx, dy } => self.scroll(id, dx, dy),
             content => self.content(content),
         }
     }
@@ -1421,6 +1652,15 @@ fn register(
                         }
                     }
                 }
+                let mut back = windows_core::BOOL::default();
+                let mut forward = windows_core::BOOL::default();
+                let has_history = if let Some(wv) = &webview {
+                    let _ = wv.CanGoBack(&mut back);
+                    let _ = wv.CanGoForward(&mut forward);
+                    true
+                } else {
+                    false
+                };
                 w(&mut |s| {
                     *s.last_url.borrow_mut() = url.clone();
                     s.emit(BrowserEventKind::NavigationCompleted {
@@ -1428,10 +1668,33 @@ fn register(
                         success,
                         status_code: status,
                     });
+                    if has_history {
+                        s.emit(BrowserEventKind::HistoryChanged {
+                            can_go_back: back.as_bool(),
+                            can_go_forward: forward.as_bool(),
+                        });
+                    }
                 });
                 Ok(())
             })),
             &mut t.navigation_completed,
+        )?;
+        webview.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |webview, args| {
+                let Some(a) = args else {
+                    return Ok(());
+                };
+                let uri = read_string(|u| a.Uri(u))?;
+                let lower = uri.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    a.SetHandled(true)?;
+                    if let Some(wv) = webview {
+                        let _ = wv.Navigate(&HSTRING::from(&uri));
+                    }
+                }
+                Ok(())
+            })),
+            &mut t.new_window_requested,
         )?;
         let url_changed = {
             let with = with.clone();
@@ -1454,8 +1717,23 @@ fn register(
             &SourceChangedEventHandler::create(Box::new(move |webview, _| changed(webview))),
             &mut t.source_changed,
         )?;
+        let w = with.clone();
         webview.add_HistoryChanged(
-            &HistoryChangedEventHandler::create(Box::new(move |webview, _| url_changed(webview))),
+            &HistoryChangedEventHandler::create(Box::new(move |webview, _| {
+                if let Some(wv) = &webview {
+                    let mut back = windows_core::BOOL::default();
+                    let mut forward = windows_core::BOOL::default();
+                    let _ = wv.CanGoBack(&mut back);
+                    let _ = wv.CanGoForward(&mut forward);
+                    w(&mut |s| {
+                        s.emit(BrowserEventKind::HistoryChanged {
+                            can_go_back: back.as_bool(),
+                            can_go_forward: forward.as_bool(),
+                        });
+                    });
+                }
+                url_changed(webview)
+            })),
             &mut t.history_changed,
         )?;
         let w = with.clone();
@@ -1794,7 +2072,6 @@ fn create_standalone(
             }
         };
         shared.standalone.set(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOW);
         Ok((hwnd, target))
     }
 }
