@@ -77,6 +77,17 @@ pub enum ScrollTarget {
     Bottom,
 }
 
+/// One Link Hint badge rendered on the DirectComposition Overlay Layer over an
+/// embedded browser surface. Coordinates are normalized (`0.0..=1.0`) to the
+/// browser's viewport so they stay aligned across zoom levels and DPI scales.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserHintBadge {
+    pub u: f32,
+    pub v: f32,
+    pub label: String,
+    pub matched: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BrowserHostAction {
     Create {
@@ -143,6 +154,20 @@ pub enum BrowserHostAction {
         id: BrowserId,
         doc_gen: u64,
         payload: String,
+    },
+    CollectHints {
+        id: BrowserId,
+        req_id: u64,
+        doc_gen: u64,
+    },
+    SetHints {
+        id: BrowserId,
+        badges: Vec<BrowserHintBadge>,
+    },
+    ActivateHint {
+        id: BrowserId,
+        index: u32,
+        doc_gen: u64,
     },
     UpdateBounds {
         id: BrowserId,
@@ -260,6 +285,35 @@ impl EvalResultForLua {
         ];
         if let Some(result) = &self.result {
             entries.push(("result", result.as_str().into()));
+        }
+        if let Some(error) = &self.error {
+            entries.push(("error", error.as_str().into()));
+        }
+        map(entries)
+    }
+}
+
+/// The table passed to `require('vima.browser')._on_hints_collected`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HintsCollectedForLua {
+    pub generation: u64,
+    pub browser_id: BrowserId,
+    pub req_id: u64,
+    pub ok: bool,
+    pub items_json: Option<String>,
+    pub error: Option<String>,
+}
+
+impl HintsCollectedForLua {
+    pub fn to_lua_payload(&self) -> Value {
+        let mut entries = vec![
+            ("generation", self.generation.into()),
+            ("browser_id", self.browser_id.0.into()),
+            ("req_id", self.req_id.into()),
+            ("ok", self.ok.into()),
+        ];
+        if let Some(items_json) = &self.items_json {
+            entries.push(("items_json", items_json.as_str().into()));
         }
         if let Some(error) = &self.error {
             entries.push(("error", error.as_str().into()));
@@ -419,6 +473,43 @@ fn number(v: &Value) -> Option<f32> {
         .or_else(|| v.as_i64().map(|i| i as f64))
         .map(|f| f as f32)
         .filter(|f| f.is_finite())
+}
+
+const MAX_HINT_BADGES: usize = 512;
+
+fn parse_hint_badges(v: &Value) -> Result<Vec<BrowserHintBadge>, String> {
+    match v {
+        Value::Nil => Ok(Vec::new()),
+        Value::Map(entries) if entries.is_empty() => Ok(Vec::new()),
+        Value::Array(items) => {
+            if items.len() > MAX_HINT_BADGES {
+                return Err(format!("too many hint badges (max {MAX_HINT_BADGES})"));
+            }
+            let mut badges = Vec::with_capacity(items.len());
+            for item in items {
+                let u = number(&item["u"])
+                    .ok_or("badge.u must be a finite number")?
+                    .clamp(0.0, 1.0);
+                let v = number(&item["v"])
+                    .ok_or("badge.v must be a finite number")?
+                    .clamp(0.0, 1.0);
+                let label = item["label"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 16)
+                    .ok_or("badge.label must be a non-empty string")?
+                    .to_owned();
+                let matched = item["matched"].as_u64().unwrap_or(0) as usize;
+                badges.push(BrowserHintBadge {
+                    u,
+                    v,
+                    label,
+                    matched,
+                });
+            }
+            Ok(badges)
+        }
+        _ => Err("badges must be an array".into()),
+    }
 }
 
 /// Bounds from Lua are in grid cells: `{ row, col, width, height }` (or
@@ -753,6 +844,26 @@ impl BrowserManager {
                 let _ = factor;
                 Ok(())
             }
+            "hints_collect" => {
+                if opts["req_id"].as_u64().is_none() {
+                    return Err("req_id must be a non-negative integer".into());
+                }
+                Ok(())
+            }
+            "hints_set" => {
+                let _ = parse_hint_badges(&opts["badges"])?;
+                Ok(())
+            }
+            "hints_activate" => {
+                if opts["index"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .is_none()
+                {
+                    return Err("index must be a non-negative integer".into());
+                }
+                Ok(())
+            }
             other => Err(format!("unknown browser op '{other}'")),
         }
     }
@@ -879,6 +990,25 @@ impl BrowserManager {
                     payload: opt_str(opts, "payload")?.ok_or("payload is required")?,
                 }
             }
+            "hints_collect" => BrowserHostAction::CollectHints {
+                id,
+                req_id: opts["req_id"]
+                    .as_u64()
+                    .ok_or("req_id must be a non-negative integer")?,
+                doc_gen: instance.doc_gen,
+            },
+            "hints_set" => BrowserHostAction::SetHints {
+                id,
+                badges: parse_hint_badges(&opts["badges"])?,
+            },
+            "hints_activate" => BrowserHostAction::ActivateHint {
+                id,
+                index: opts["index"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("index must be a non-negative integer")?,
+                doc_gen: instance.doc_gen,
+            },
             other => return Err(format!("unknown browser op '{other}'")),
         }])
     }
@@ -1068,6 +1198,33 @@ impl BrowserManager {
             eval_req_id,
             ok,
             result: if ok { result } else { None },
+            error,
+        })
+    }
+
+    /// Link hint collection results from an outdated document are dropped.
+    pub fn on_host_hints_collected(
+        &mut self,
+        id: BrowserId,
+        req_id: u64,
+        doc_gen: u64,
+        ok: bool,
+        items_json: Option<String>,
+        error: Option<String>,
+    ) -> Option<HintsCollectedForLua> {
+        let instance = self.instances.get(&id)?;
+        if instance.lifecycle == BrowserLifecycle::Closed
+            || doc_gen != instance.doc_gen
+            || !self.is_linked(id)
+        {
+            return None;
+        }
+        Some(HintsCollectedForLua {
+            generation: self.active_generation,
+            browser_id: id,
+            req_id,
+            ok,
+            items_json: if ok { items_json } else { None },
             error,
         })
     }
@@ -2059,5 +2216,65 @@ mod tests {
         assert_eq!(payload["event"], Value::from("history_changed"));
         assert_eq!(payload["can_go_back"], Value::from(true));
         assert_eq!(payload["can_go_forward"], Value::from(false));
+
+        // Link hints work even when allow_js = false on external origins.
+        navigate(&mut m, a, "https://example.org/docs");
+        let doc_gen = m.instance(a).unwrap().doc_gen;
+        assert_eq!(
+            ok(&mut m, "hints_collect", a, vec![("req_id", 7u64.into())]),
+            [BrowserHostAction::CollectHints {
+                id: a,
+                req_id: 7,
+                doc_gen,
+            }]
+        );
+        let collected = m
+            .on_host_hints_collected(a, 7, doc_gen, true, Some("[]".into()), None)
+            .unwrap();
+        assert_eq!(collected.to_lua_payload()["items_json"], Value::from("[]"));
+        assert!(
+            m.on_host_hints_collected(a, 7, doc_gen - 1, true, Some("[]".into()), None)
+                .is_none()
+        );
+        assert_eq!(
+            ok(
+                &mut m,
+                "hints_set",
+                a,
+                vec![(
+                    "badges",
+                    Value::Array(vec![opts(vec![
+                        ("u", 0.25.into()),
+                        ("v", 0.5.into()),
+                        ("label", "as".into()),
+                        ("matched", 1u64.into()),
+                    ])])
+                )]
+            ),
+            [BrowserHostAction::SetHints {
+                id: a,
+                badges: vec![BrowserHintBadge {
+                    u: 0.25,
+                    v: 0.5,
+                    label: "as".into(),
+                    matched: 1,
+                }],
+            }]
+        );
+        assert_eq!(
+            ok(&mut m, "hints_set", a, vec![("badges", Value::Map(vec![]))]),
+            [BrowserHostAction::SetHints {
+                id: a,
+                badges: vec![],
+            }]
+        );
+        assert_eq!(
+            ok(&mut m, "hints_activate", a, vec![("index", 3u64.into())]),
+            [BrowserHostAction::ActivateHint {
+                id: a,
+                index: 3,
+                doc_gen,
+            }]
+        );
     }
 }

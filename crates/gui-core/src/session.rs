@@ -294,6 +294,14 @@ pub enum UiToCoreCommand {
         result: Option<String>,
         error: Option<String>,
     },
+    BrowserHintsCollected {
+        id: BrowserId,
+        req_id: u64,
+        doc_gen: u64,
+        ok: bool,
+        items_json: Option<String>,
+        error: Option<String>,
+    },
     RetryRestart,
     Shutdown,
 }
@@ -1889,6 +1897,25 @@ impl Session {
                     conn.notify(
                         "nvim_exec_lua",
                         lua_bridge::browser_eval_result_call(result.to_lua_payload()),
+                    );
+                }
+            }
+            C::BrowserHintsCollected {
+                id,
+                req_id,
+                doc_gen,
+                ok,
+                items_json,
+                error,
+            } => {
+                if let Some(result) = self
+                    .browser
+                    .on_host_hints_collected(id, req_id, doc_gen, ok, items_json, error)
+                    && let Some(conn) = &self.conn
+                {
+                    conn.notify(
+                        "nvim_exec_lua",
+                        lua_bridge::browser_hints_collected_call(result.to_lua_payload()),
                     );
                 }
             }

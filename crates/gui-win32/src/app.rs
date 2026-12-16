@@ -21,7 +21,7 @@ use crate::{
     window::{self, Event},
 };
 use gui_core::{
-    browser::BrowserHostAction,
+    browser::{BrowserHintBadge, BrowserHostAction},
     config::{CliArgs, Config, GpuPreference, StartupConfig, default_cache_dir},
     input::{HitTarget, ImeDirective, SurfaceLayer, hit_test},
     session::{
@@ -267,6 +267,8 @@ struct SessionState {
     browser_capture: Option<BrowserId>,
     /// Last observed focused browser id, so focus transitions mark the overlay dirty.
     last_focused_browser: Option<BrowserId>,
+    /// Active link-hint badges rendered on the overlay layer per browser.
+    browser_hints: HashMap<BrowserId, Vec<BrowserHintBadge>>,
     quit: bool,
     exit_reason: Option<String>,
     error: Option<Error>,
@@ -343,6 +345,7 @@ impl SessionState {
             idle_presents: 0,
             browser_capture: None,
             last_focused_browser: None,
+            browser_hints: HashMap::new(),
             quit: false,
             exit_reason: None,
             error: None,
@@ -417,6 +420,16 @@ impl SessionState {
     /// handled it yet).
     fn promote_window(&mut self, id: WindowId, ctx: &GraphicsContext) -> Result<bool> {
         let focused_browser = self.focused_browser_rect(id);
+        let browser_hints: Vec<(RectF, &[BrowserHintBadge])> = self
+            .snapshot
+            .browsers
+            .iter()
+            .filter(|b| b.window_id == id)
+            .filter_map(|b| {
+                let badges = self.browser_hints.get(&b.browser_id)?;
+                (!badges.is_empty()).then_some((b.rect, badges.as_slice()))
+            })
+            .collect();
         let has_content = self.snapshot.generation != 0 || self.banner.is_some();
         let renderer = self.gfx.renderer.as_mut().ok_or(Error::from(E_FAIL))?;
         let win = self.windows.get_mut(&id).unwrap();
@@ -438,6 +451,7 @@ impl SessionState {
             preedit: &win.ime.last_preedit,
             banner: self.banner.as_ref().filter(|_| id == WindowId::MAIN),
             focused_browser,
+            browser_hints,
         };
         let info = &mut win.overlay;
         let drawn = surface.promote(ctx, size, |staged| {
@@ -585,12 +599,13 @@ impl SessionState {
                     }
                 }
                 self.banner = snapshot.banner.clone();
-                let focused_browser_changed = self.browser.has_focus().is_some()
+                let browser_overlay_changed = (self.browser.has_focus().is_some()
+                    || !self.browser_hints.is_empty())
                     && self.snapshot.browsers != snapshot.browsers;
                 for (&id, win) in &mut self.windows {
                     win.dirty.base |= font_changed || changed(&self.snapshot, &snapshot, id, false);
                     win.dirty.overlay |= font_changed
-                        || focused_browser_changed
+                        || browser_overlay_changed
                         || changed(&self.snapshot, &snapshot, id, true)
                         || (win.ime.in_composition && win.dirty.base);
                 }
@@ -647,6 +662,35 @@ impl SessionState {
             Core::BrowserAction(action) => {
                 if matches!(action, BrowserHostAction::Blur) {
                     self.browser_capture = None;
+                }
+                let mut hints_changed = false;
+                match &action {
+                    BrowserHostAction::SetHints { id, badges } => {
+                        if badges.is_empty() {
+                            hints_changed = self.browser_hints.remove(id).is_some();
+                        } else {
+                            self.browser_hints.insert(*id, badges.clone());
+                            hints_changed = true;
+                        }
+                    }
+                    BrowserHostAction::Close { id }
+                    | BrowserHostAction::Hide { id }
+                    | BrowserHostAction::Detach { id }
+                    | BrowserHostAction::Navigate { id, .. }
+                    | BrowserHostAction::Reload { id }
+                    | BrowserHostAction::GoBack { id }
+                    | BrowserHostAction::GoForward { id }
+                    | BrowserHostAction::Scroll { id, .. }
+                    | BrowserHostAction::ScrollTo { id, .. }
+                    | BrowserHostAction::ActivateHint { id, .. } => {
+                        hints_changed = self.browser_hints.remove(id).is_some();
+                    }
+                    _ => {}
+                }
+                if hints_changed {
+                    for win in self.windows.values_mut() {
+                        win.dirty.overlay = true;
+                    }
                 }
                 if let BrowserHostAction::Hide { id } | BrowserHostAction::Close { id } = action
                     && self.browser_capture == Some(id)
@@ -715,6 +759,16 @@ impl SessionState {
                     .find(|b| b.browser_id == fid && b.window_id == id)
                     .map(|b| b.rect)
             });
+            let browser_hints: Vec<(RectF, &[BrowserHintBadge])> = self
+                .snapshot
+                .browsers
+                .iter()
+                .filter(|b| b.window_id == id)
+                .filter_map(|b| {
+                    let badges = self.browser_hints.get(&b.browser_id)?;
+                    (!badges.is_empty()).then_some((b.rect, badges.as_slice()))
+                })
+                .collect();
             let cell = renderer
                 .fonts
                 .primary_cell_metrics(FontRole::Editor, win.dpi);
@@ -724,6 +778,7 @@ impl SessionState {
                 preedit: &win.ime.last_preedit,
                 banner: self.banner.as_ref().filter(|_| id == WindowId::MAIN),
                 focused_browser,
+                browser_hints,
             };
             let before = surface.present_count;
             if renderer.render(ctx, surface, &frame, win.dirty, &mut win.overlay)? {

@@ -3,6 +3,7 @@ use crate::{
     dwrite::DirectWriteShaper,
 };
 use gui_core::{
+    browser::BrowserHintBadge,
     grid::ResolvedColors,
     input::{GridSurface, SurfaceLayer},
     session::{BannerAction, BannerKind, RenderSnapshot, StatusBanner},
@@ -109,6 +110,8 @@ pub struct Frame<'a> {
     pub banner: Option<&'a StatusBanner>,
     /// Core-pixel rect of the focused embedded browser in `view.id`, if any.
     pub focused_browser: Option<RectF>,
+    /// Active link-hint badges per embedded browser in `view.id`.
+    pub browser_hints: Vec<(RectF, &'a [BrowserHintBadge])>,
 }
 impl Frame<'_> {
     fn surfaces(&self, overlay: bool) -> impl Iterator<Item = &GridSurface> {
@@ -131,6 +134,7 @@ impl Frame<'_> {
     }
     pub fn needs_overlay(&self) -> bool {
         self.focused_browser.is_some()
+            || !self.browser_hints.is_empty()
             || self.surfaces(true).next().is_some()
             || self.has_popup()
             || self.has_preedit()
@@ -711,9 +715,100 @@ impl Renderer {
         Ok(())
     }
 
+    fn browser_hint_badges(
+        &mut self,
+        view: View,
+        browser_core_rect: RectF,
+        badges: &[BrowserHintBadge],
+    ) -> Result<()> {
+        let area = view.transform(browser_core_rect);
+        if area.width <= 0. || area.height <= 0. || badges.is_empty() {
+            return Ok(());
+        }
+        let scale = view.cell.dpi.scale_factor();
+        let ui_cell = self.fonts.primary_cell_metrics(FontRole::Ui, view.cell.dpi);
+        let pad_x = (4. * scale).round().max(3.);
+        let pad_y = (1. * scale).round().max(1.);
+        let radius = (3. * scale).round().max(2.);
+        let stroke = (1. * scale).round().max(1.);
+        let style = FontStyle {
+            bold: true,
+            italic: false,
+        };
+        let bg = Color::from_rgb_u32(0xf6c177);
+        let border = Color::from_rgb_u32(0x232136);
+        let fg_rest = Color::from_rgb_u32(0x232136);
+        let fg_matched = Color::from_rgb_u32(0xb4637a);
+
+        self.clip(area, |this| {
+            for badge in badges {
+                let mut text_w = 0.0_f32;
+                let mut advances = Vec::with_capacity(badge.label.len());
+                for ch in badge.label.chars() {
+                    let mut buf = [0; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    let adv = this
+                        .fonts
+                        .shape_cluster(FontRole::Ui, style, s, view.cell.dpi)
+                        .map_or(ui_cell.cell_width, |r| r.total_advance);
+                    advances.push((ch, adv));
+                    text_w += adv;
+                }
+                let pill_w = (text_w + pad_x * 2.).ceil();
+                let pill_h = (ui_cell.line_height + pad_y * 2.).ceil();
+                let max_x = (area.right() - pill_w).max(area.x);
+                let max_y = (area.bottom() - pill_h).max(area.y);
+                let x = (area.x + badge.u.clamp(0., 1.) * area.width)
+                    .round()
+                    .clamp(area.x, max_x);
+                let y = (area.y + badge.v.clamp(0., 1.) * area.height)
+                    .round()
+                    .clamp(area.y, max_y);
+                let pill = rect(x, y, pill_w, pill_h);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: bounds(pill),
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                let bg_brush = Self::brush(&this.dc, &mut this.brushes, bg)?;
+                unsafe {
+                    this.dc.FillRoundedRectangle(&rr, bg_brush);
+                }
+                let border_brush = Self::brush(&this.dc, &mut this.brushes, border)?;
+                unsafe {
+                    this.dc
+                        .DrawRoundedRectangle(&rr, border_brush, stroke, None);
+                }
+                let mut gx = x + pad_x;
+                let gy = y + pad_y + ui_cell.baseline;
+                for (idx, (ch, adv)) in advances.into_iter().enumerate() {
+                    let mut buf = [0; 4];
+                    let fg = if idx < badge.matched {
+                        fg_matched
+                    } else {
+                        fg_rest
+                    };
+                    let _ = this.glyph(
+                        point(gx, gy),
+                        ch.encode_utf8(&mut buf),
+                        FontRole::Ui,
+                        style,
+                        view.cell.dpi,
+                        fg,
+                    )?;
+                    gx += adv;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn paint_overlay(&mut self, f: &Frame, info: &mut OverlayInfo) -> Result<()> {
         if let Some(browser_rect) = f.focused_browser {
             self.browser_focus_border(f.view, browser_rect)?;
+        }
+        for &(browser_rect, badges) in &f.browser_hints {
+            self.browser_hint_badges(f.view, browser_rect, badges)?;
         }
         for s in f.surfaces(true) {
             self.grid(f, s)?;

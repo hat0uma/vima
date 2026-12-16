@@ -253,6 +253,14 @@ pub fn browser_eval_result_call(payload: Value) -> Vec<Value> {
     ]
 }
 
+/// `nvim_exec_lua` params delivering one link-hint collection result.
+pub fn browser_hints_collected_call(payload: Value) -> Vec<Value> {
+    vec![
+        "return require('vima.browser')._on_hints_collected(...)".into(),
+        Value::Array(vec![payload]),
+    ]
+}
+
 /// `nvim_exec_lua` params for `require('vima.window').externalize`. Returns
 /// `{ ok, error, winid }`.
 pub fn window_externalize_call(winid: i64, width: Option<u32>, height: Option<u32>) -> Vec<Value> {

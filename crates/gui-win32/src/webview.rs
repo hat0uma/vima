@@ -217,6 +217,92 @@ fn read_string(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
     get(&mut value)?;
     Ok(take_pwstr(value))
 }
+
+/// Host-owned fixed script that collects visible clickable elements in the
+/// viewport without modifying the DOM (safe under strict CSP and `allow_js=false`).
+fn build_collect_hints_script(doc_gen: u64) -> String {
+    format!(
+        r#"((docGen)=>{{
+const vw=window.innerWidth||document.documentElement.clientWidth||1;
+const vh=window.innerHeight||document.documentElement.clientHeight||1;
+const sel='a[href],button,input:not([type="hidden"]),textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[contenteditable]:not([contenteditable="false"]),[onclick],[tabindex]:not([tabindex="-1"])';
+const seen=new Set();
+const raw=[];
+const walk=(root)=>{{
+  let nodes;
+  try{{nodes=root.querySelectorAll(sel);}}catch(_){{return;}}
+  for(const el of nodes){{if(!seen.has(el)){{seen.add(el);raw.push(el);}}}}
+  let all;
+  try{{all=root.querySelectorAll('*');}}catch(_){{return;}}
+  for(const el of all){{if(el.shadowRoot)walk(el.shadowRoot);}}
+}};
+walk(document);
+const isEdit=(el)=>{{
+  const tag=(el.tagName||'').toUpperCase();
+  if(tag==='TEXTAREA'||tag==='SELECT'||el.isContentEditable)return true;
+  if(tag==='INPUT'){{
+    const t=(el.type||'text').toLowerCase();
+    return !['button','submit','reset','checkbox','radio','image','file'].includes(t);
+  }}
+  return false;
+}};
+const picked=[];
+for(const el of raw){{
+  if(el.disabled||el.getAttribute('aria-disabled')==='true')continue;
+  const st=getComputedStyle(el);
+  if(!st||st.display==='none'||st.visibility==='hidden'||parseFloat(st.opacity)===0||st.pointerEvents==='none')continue;
+  const rects=el.getClientRects();
+  let rect=null;
+  for(const r of rects){{
+    if(r.width>=2&&r.height>=2&&r.right>0&&r.bottom>0&&r.left<vw&&r.top<vh){{rect=r;break;}}
+  }}
+  if(!rect)continue;
+  const cx=Math.min(vw-1,Math.max(0,(Math.max(0,rect.left)+Math.min(vw,rect.right))/2));
+  const cy=Math.min(vh-1,Math.max(0,(Math.max(0,rect.top)+Math.min(vh,rect.bottom))/2));
+  const hit=document.elementFromPoint(cx,cy);
+  if(hit&&hit!==el&&!el.contains(hit)&&!hit.contains(el)){{
+    const rn=el.getRootNode&&el.getRootNode();
+    if(!rn||!rn.host||!hit.contains(rn.host))continue;
+  }}
+  const left=Math.min(vw-1,Math.max(0,rect.left));
+  const top=Math.min(vh-1,Math.max(0,rect.top));
+  const anchor=el.href?el:(el.closest?el.closest('a[href]'):null);
+  picked.push({{
+    el,left,top,u:left/vw,v:top/vh,
+    href:anchor&&anchor.href?anchor.href:null,
+    tag:(el.tagName||'').toLowerCase(),
+    editable:isEdit(el),
+    text:((el.innerText||el.getAttribute('aria-label')||el.getAttribute('title')||el.value||'').replace(/\s+/g,' ').trim()).slice(0,60)
+  }});
+}}
+picked.sort((a,b)=>(Math.abs(a.top-b.top)>6?a.top-b.top:a.left-b.left));
+const dedup=[];
+for(const item of picked){{
+  if(!dedup.some((p)=>Math.abs(p.left-item.left)<5&&Math.abs(p.top-item.top)<5))dedup.push(item);
+  if(dedup.length>=250)break;
+}}
+window.__vimaHintTargets={{gen:docGen,els:dedup.map((d)=>d.el)}};
+return dedup.map((d,i)=>({{i,u:d.u,v:d.v,href:d.href,tag:d.tag,editable:d.editable,text:d.text}}));
+}})({doc_gen})"#
+    )
+}
+
+/// Host-owned fixed script that activates a previously collected hint target.
+fn build_activate_hint_script(doc_gen: u64, index: u32) -> String {
+    format!(
+        r#"((docGen,idx)=>{{
+const t=window.__vimaHintTargets;
+window.__vimaHintTargets=null;
+if(!t||t.gen!==docGen)return;
+const el=t.els[idx];
+if(!el||!el.isConnected)return;
+const tag=(el.tagName||'').toUpperCase();
+const editable=tag==='TEXTAREA'||tag==='SELECT'||el.isContentEditable||
+  (tag==='INPUT'&&!['button','submit','reset','checkbox','radio','image','file'].includes((el.type||'text').toLowerCase()));
+if(editable){{el.focus();}}else{{el.click();}}
+}})({doc_gen},{index})"#
+    )
+}
 fn physical(core: RectF, (sx, sy): (f32, f32)) -> RECT {
     RECT {
         left: (core.x * sx).round() as i32,
@@ -941,24 +1027,41 @@ impl WebView2Host {
             | SetZoom { id, .. }
             | EvalJs { id, .. }
             | PostMessage { id, .. }
+            | CollectHints { id, .. }
+            | SetHints { id, .. }
+            | ActivateHint { id, .. }
             | Focus { id } => *id,
             _ => return,
         };
         let Some(b) = self.browsers.get_mut(&id) else {
-            if let EvalJs {
-                eval_req_id,
-                doc_gen,
-                ..
-            } = action
-            {
-                (self.sink)(Command::BrowserEvalResult {
-                    id,
+            match action {
+                EvalJs {
                     eval_req_id,
                     doc_gen,
-                    ok: false,
-                    result: None,
-                    error: Some("browser is closed".into()),
-                });
+                    ..
+                } => {
+                    (self.sink)(Command::BrowserEvalResult {
+                        id,
+                        eval_req_id,
+                        doc_gen,
+                        ok: false,
+                        result: None,
+                        error: Some("browser is closed".into()),
+                    });
+                }
+                CollectHints {
+                    req_id, doc_gen, ..
+                } => {
+                    (self.sink)(Command::BrowserHintsCollected {
+                        id,
+                        req_id,
+                        doc_gen,
+                        ok: false,
+                        items_json: None,
+                        error: Some("browser is closed".into()),
+                    });
+                }
+                _ => {}
             }
             return;
         };
@@ -1049,6 +1152,51 @@ impl WebView2Host {
                     webview
                         .PostWebMessageAsJson(&payload)
                         .or_else(|_| webview.PostWebMessageAsString(&payload))
+                }
+                CollectHints {
+                    req_id, doc_gen, ..
+                } => {
+                    let sink = self.sink.clone();
+                    let reply =
+                        move |ok: bool, items_json: Option<String>, error: Option<String>| {
+                            sink(Command::BrowserHintsCollected {
+                                id,
+                                req_id,
+                                doc_gen,
+                                ok,
+                                items_json,
+                                error,
+                            })
+                        };
+                    if shared.doc_gen.get() != doc_gen {
+                        reply(false, None, Some("document changed".into()));
+                        return;
+                    }
+                    let script = build_collect_hints_script(doc_gen);
+                    let handler = ExecuteScriptCompletedHandler::create(Box::new({
+                        let reply = reply.clone();
+                        move |result, json| {
+                            match result {
+                                Ok(()) => reply(true, Some(json), None),
+                                Err(e) => reply(false, None, Some(message(&e))),
+                            }
+                            Ok(())
+                        }
+                    }));
+                    let started = webview.ExecuteScript(&HSTRING::from(script), &handler);
+                    if let Err(e) = &started {
+                        reply(false, None, Some(message(e)));
+                    }
+                    started
+                }
+                SetHints { .. } => Ok(()),
+                ActivateHint { index, doc_gen, .. } => {
+                    if shared.doc_gen.get() != doc_gen {
+                        return;
+                    }
+                    let script = build_activate_hint_script(doc_gen, index);
+                    let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    webview.ExecuteScript(&HSTRING::from(script), &handler)
                 }
                 _ => Ok(()),
             }

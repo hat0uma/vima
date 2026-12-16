@@ -471,6 +471,51 @@ fn live_webview2_lazy_init_modes_and_teardown() {
     assert_eq!(attach_failures(&h.log.borrow()), Vec::<String>::new());
     assert_eq!(navigations_completed(&h.log.borrow(), id), 2, "no reloads");
 
+    // 3b. Link hints: collect visible clickable elements and activate one in live WebView2.
+    let _ = h.eval(
+        id,
+        "document.body.innerHTML = '<button id=\"hb\" style=\"position:fixed;left:20px;top:20px;width:80px;height:30px\" onclick=\"window.__hintClicked=true\">Go</button><input id=\"hi\" style=\"position:fixed;left:20px;top:70px;width:80px;height:24px\">';",
+    );
+    let doc_gen = h.doc_gen(id);
+    h.act(A::CollectHints {
+        id,
+        req_id: 77,
+        doc_gen,
+    });
+    let mut hints_json = None;
+    let got_hints = pump(&mut h.host, &h.log, 10000, |log| {
+        hints_json = log.iter().find_map(|c| match c {
+            Command::BrowserHintsCollected {
+                req_id: 77,
+                ok: true,
+                items_json: Some(json),
+                ..
+            } => Some(json.clone()),
+            _ => None,
+        });
+        hints_json.is_some()
+    });
+    assert!(got_hints, "CollectHints timed out");
+    let json = hints_json.unwrap();
+    assert!(
+        json.contains("\"tag\":\"button\"")
+            && json.contains("\"tag\":\"input\"")
+            && json.contains("\"editable\":true"),
+        "unexpected hints json: {json}"
+    );
+    // Clearing overlay badges before ActivateHint (as Lua does) must not drop collected targets.
+    h.act(A::SetHints { id, badges: vec![] });
+    h.act(A::ActivateHint {
+        id,
+        index: 0,
+        doc_gen,
+    });
+    settle(&mut h.host, &h.log, 150);
+    assert_eq!(
+        h.eval(id, "Boolean(window.__hintClicked)"),
+        (true, Some("true".into()))
+    );
+
     // 4. Close emits exactly one `closed` and tears everything down.
     h.act(A::Close { id });
     h.act(A::Close { id });
