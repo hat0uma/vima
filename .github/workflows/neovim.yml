@@ -10,11 +10,30 @@ permissions:
   contents: read
 
 jobs:
-  windows:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build Vima
+        run: cargo build --locked --release -p gui-win32
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vima-binary
+          path: target/release/vima.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
     runs-on: windows-2022
     timeout-minutes: 40
     env:
       CARGO_TARGET_DIR: target/rust
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -52,6 +71,7 @@ jobs:
         run: git apply --index --whitespace=error ../../tools/neovim/terminal-width.patch
 
       - name: Set up MSVC x64
+        if: steps.nvim.outputs.cache-hit != 'true'
         working-directory: target/nvim-ci
         run: ./.github/scripts/env.ps1
 
@@ -87,13 +107,41 @@ jobs:
           & $env:VIMA_TEST_NVIM --clean --headless -c "if !has('term_ignore_cellwidths') | cquit | endif" -c 'qa!'
           cargo test --locked --workspace --lib --bins --test grid_live_integration
 
-      - name: Build Vima
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --locked --release -p gui-win32
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tested-neovim
+          compression-level: 1
+          path: |
+            target/nvim-ci/dist
+            target/nvim-ci/LICENSE.txt
+            target/nvim-ci/.github/scripts/env.ps1
+            !target/nvim-ci/dist/**/*.pdb
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: [build, test]
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: vima-binary
+          path: target/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: tested-neovim
+          path: target/nvim-ci
+      - name: Set up MSVC x64
+        working-directory: target/nvim-ci
+        run: ./.github/scripts/env.ps1
 
       - name: Package and launch the extracted application
-        run: ./tools/package-win64.ps1 -Vima "$env:CARGO_TARGET_DIR/release/vima.exe"
+        run: ./tools/package-win64.ps1
 
       - name: Build the per-user installer
         run: |
