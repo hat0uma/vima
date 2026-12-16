@@ -75,7 +75,13 @@ pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
 
 [Vima Windows](.github/workflows/neovim.yml) は `main` への push、PR、手動実行で Vima と[パッチ版 Neovim](tools/neovim/terminal-width.patch) をビルドします。テストに加えて ZIP を展開し、同梱版 Neovim と Lua SDK で起動できたことを確認してから成果物を保存します。
 
-リリースする場合は対象コミットに `v` で始まる新しいバージョンタグ（例 `v0.1.0`）を付けて push します。タグのビルドとテストに成功すると、検証済みの ZIP を添付した GitHub Release が自動公開されます。
+### Release Please
+
+`main` のビルドに成功すると、[Release Please](release-please-config.json) が Conventional Commits を集計してリリース PR を作成・更新します。機能追加には `feat:`、修正には `fix:`、破壊的変更には `feat!:` などを使います。初回は `v0.1.0` です。
+
+リリース PR で `CHANGELOG.md` とバージョンを確認し、マージします。マージ後のビルドが通るとタグと GitHub Release が作成され、そのコミットで検証した `vima-win64.zip` が添付されます。手動でタグを作成する必要はありません。
+
+既定の `GITHUB_TOKEN` を使う場合は、リポジトリの Settings → Actions → General → Workflow permissions で `Allow GitHub Actions to create and approve pull requests` を有効にします。ワークフローは PR を自動承認・自動マージしません。専用のトークンを使う場合は、Contents、Pull requests、Issues に書き込み権限を持つ `RELEASE_PLEASE_TOKEN` を Actions のシークレットに設定します。
 
 上流を更新するときはワークフローの `neovim/neovim` の `ref` を新しいコミット SHA に変更します。適用に失敗した場合は、その SHA のクリーンな作業ツリーで差分を調整し、`git -c diff.suppressBlankEmpty=true diff HEAD --output=terminal-width.patch -- src/nvim` でパッチを再生成します。回帰テストは [terminal_width_spec.lua](tools/neovim/terminal_width_spec.lua) で管理します。
 

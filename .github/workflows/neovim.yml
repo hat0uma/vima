@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
 
 permissions:
@@ -79,22 +78,68 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  release-please:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: windows
+    runs-on: ubuntu-latest
+    concurrency: release-please-main
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Check that the tested commit is still on top of main
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          echo "sha=$head" >> "$GITHUB_OUTPUT"
+      - uses: googleapis/release-please-action@v4
+        id: release
+        if: steps.head.outputs.sha == github.sha
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  attach-zip:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - name: Locate the build for the release commit
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+        run: |
+          # Another change may have landed while the release commit was building.
+          run_id=$GITHUB_RUN_ID
+          if [[ "$RELEASE_SHA" != "$GITHUB_SHA" ]]; then
+            [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/neovim.yml/runs?branch=main&event=push&head_sha=$RELEASE_SHA&status=success" --jq '.workflow_runs[0].id // empty')
+            test -n "$run_id"
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v8
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.build.outputs.run_id }}
           name: vima-win64.zip
           skip-decompress: true
       - name: Publish the tested ZIP
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.release-please.outputs.tag }}
         run: |
           unzip -tq vima-win64.zip
-          gh release create "$TAG" vima-win64.zip --verify-tag --generate-notes
+          gh release upload "$TAG" vima-win64.zip --clobber
