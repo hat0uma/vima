@@ -315,11 +315,11 @@ fn live_webview2_lazy_init_modes_and_teardown() {
     });
     let (gen2, payload) = web_messages(&h.log.borrow(), id).pop().unwrap();
     assert_eq!((gen2, payload.as_str()), (2, r#"{"loaded":"second"}"#));
-    assert!(
-        h.log.borrow().iter().any(|c| matches!(c,
-            Command::BrowserHostEvent { id: i, kind: BrowserEventKind::TitleChanged { title } } if *i == id && title == "second")),
-        "title_changed"
-    );
+    // DocumentTitleChanged can arrive after the page's WebMessageReceived.
+    h.wait("title_changed", |log| {
+        log.iter().any(|c| matches!(c,
+            Command::BrowserHostEvent { id: i, kind: BrowserEventKind::TitleChanged { title } } if *i == id && title == "second"))
+    });
     assert_eq!(h.eval(id, "1 + 41"), (true, Some("42".into())));
     assert_eq!(
         h.eval(
