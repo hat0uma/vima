@@ -1139,6 +1139,7 @@ struct Host {
     want_promote: bool,
     sessions: Vec<SessionState>,
     resident: Option<Resident>,
+    single: Option<DaemonServer>,
     /// Normal mode's temporary priority boost, released at the first frame
     /// (or dropped with the host on an early exit). Never in `--daemon`.
     startup_boost: Option<StartupBoost>,
@@ -1255,6 +1256,64 @@ impl Host {
         Ok(())
     }
 
+    fn poll_single(&self) {
+        let Some(server) = &self.single else { return };
+        // A second launch can arrive while the first is still attaching.
+        let Some(state) = self.sessions.first().filter(|s| s.first_drawn && !s.quit) else {
+            return;
+        };
+        let Some(win) = state.windows.get(&WindowId::MAIN) else {
+            return;
+        };
+        while let Some(request) = server.try_recv() {
+            let (paths, reply) = match request {
+                DaemonRequest::Open { paths, reply } => (paths, reply),
+                DaemonRequest::Launch { reply, .. }
+                | DaemonRequest::Status { reply }
+                | DaemonRequest::Stop { reply } => {
+                    let _ = reply.send(DaemonResponse::Error("not a Resident Host".into()));
+                    continue;
+                }
+            };
+            unsafe {
+                if IsIconic(win.hwnd).as_bool() {
+                    let _ = ShowWindow(win.hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(win.hwnd);
+            }
+            if paths.is_empty() {
+                let _ = reply.send(DaemonResponse::Launched);
+                continue;
+            }
+            // Never wait for Neovim on the window thread. Pass filenames as
+            // RPC data, including spaces, quotes and Ex metacharacters.
+            let session = state.session.clone();
+            std::thread::spawn(move || {
+                let lua = r#"
+                    local paths = ...
+                    local first
+                    for _, path in ipairs(paths) do
+                        local buf = vim.fn.bufadd(path)
+                        assert(buf > 0, 'Could not add ' .. path)
+                        vim.bo[buf].buflisted = true
+                        first = first or buf
+                    end
+                    vim.api.nvim_cmd({cmd='buffer', args={tostring(first)}, mods={hide=true}}, {})
+                "#;
+                let files = rmpv::Value::Array(paths.into_iter().map(Into::into).collect());
+                let result = session.call_nvim(
+                    "nvim_exec_lua",
+                    vec![lua.into(), rmpv::Value::Array(vec![files])],
+                    Duration::from_secs(10),
+                );
+                let _ = reply.send(match result {
+                    Ok(_) => DaemonResponse::Launched,
+                    Err(e) => DaemonResponse::Error(e),
+                });
+            });
+        }
+    }
+
     fn poll_daemon(&mut self) {
         let Some(resident) = &self.resident else {
             return;
@@ -1262,6 +1321,10 @@ impl Host {
         let requests: Vec<_> = std::iter::from_fn(|| resident.server.try_recv()).collect();
         for request in requests {
             match request {
+                DaemonRequest::Open { reply, .. } => {
+                    let _ =
+                        reply.send(DaemonResponse::Error("not a single-instance window".into()));
+                }
                 DaemonRequest::Launch {
                     received_at,
                     cwd,
@@ -1411,6 +1474,7 @@ impl Host {
                 state.quit = true;
             }
         }
+        self.poll_single();
         // First frame up: back to the original priority before the
         // below-normal GPU promotion worker starts.
         if self.startup_boost.is_some()
@@ -1712,6 +1776,29 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if config.startup.runtime_lua_dir.is_none() {
         config.startup.runtime_lua_dir = runtime_dir();
     }
+    let reuse = config.startup.single_instance
+        && !cli.use_daemon
+        && !cli.wait
+        && !cli.daemon
+        && !cli.daemon_status
+        && !cli.daemon_stop
+        && !config.startup.log_startup_timings
+        && config.startup.bench_auto_exit_ms.is_none()
+        && matches!(
+            config.connection,
+            gui_core::config::ConnectionTarget::Local { .. }
+        )
+        && cli.nvim_args.iter().all(|arg| {
+            arg.to_str()
+                .is_some_and(|s| !s.is_empty() && !s.starts_with(['-', '+']))
+        });
+    if reuse {
+        let pipe = format!(
+            "{}-single",
+            daemon::pipe_path(config.startup.daemon_pipe.as_deref())?
+        );
+        return run_normal(cli, config, Some(pipe));
+    }
     if cli.daemon || cli.daemon_status || cli.daemon_stop || config.startup.use_daemon {
         let pipe = daemon::pipe_path(config.startup.daemon_pipe.as_deref())?;
         if cli.daemon_status {
@@ -1739,7 +1826,7 @@ pub fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             None => log::debug!("No Resident Host on {pipe}; starting normally"),
         }
     }
-    run_normal(cli, config)
+    run_normal(cli, config, None)
 }
 
 fn daemon_status(pipe: &str) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1771,14 +1858,49 @@ fn daemon_stop(pipe: &str) -> std::result::Result<(), Box<dyn std::error::Error>
 fn run_normal(
     mut cli: CliArgs,
     config: Config,
+    pipe: Option<String>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let main = Arc::new(AtomicIsize::new(0));
+    let mut single = None;
+    if let Some(pipe) = pipe {
+        // Exclusive creation also elects one owner on simultaneous launches.
+        for _ in 0..2 {
+            let target = main.clone();
+            match DaemonServer::bind(&pipe, move || {
+                post(target.load(Ordering::Acquire), window::WM_APP_DAEMON_WAKE)
+            }) {
+                Ok(server) => {
+                    single = Some(server);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    let paths = cli
+                        .nvim_args
+                        .iter()
+                        .map(|arg| {
+                            std::path::absolute(arg)?
+                                .into_os_string()
+                                .into_string()
+                                .map_err(|_| std::io::Error::other("invalid Unicode path"))
+                        })
+                        .collect::<std::io::Result<Vec<_>>>()?;
+                    if daemon::try_open(&pipe, paths)? {
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if single.is_none() {
+            return Err("single-instance owner unavailable".into());
+        }
+    }
     cli.cache_dir = default_cache_dir();
     let origin = process_start();
     // Before any worker thread: P-cores and no EcoQoS until the first frame.
     let startup_boost = StartupBoost::acquire();
     let startup = config.startup.clone();
     let fonts = config.font.clone();
-    let main = Arc::new(AtomicIsize::new(0));
     // 0. Guess the grid from the last launch with the same window size, DPI
     //    and font, so Neovim is attached the moment it is spawned.
     let dpi = system_dpi();
@@ -1845,6 +1967,7 @@ fn run_normal(
         want_promote,
         sessions: vec![state],
         resident: None,
+        single,
         startup_boost: Some(startup_boost),
         quit: false,
         error: None,
@@ -1897,6 +2020,7 @@ fn run_daemon(
         // with a WARP fallback) and never promotes.
         want_promote: false,
         sessions: Vec::new(),
+        single: None,
         resident: Some(Resident {
             server,
             dwrite: SharedDirectWrite::new()?,

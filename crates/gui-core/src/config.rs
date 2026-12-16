@@ -388,6 +388,8 @@ pub struct StartupConfig {
     pub bench_auto_exit_ms: Option<u64>,
     pub runtime_lua_dir: Option<PathBuf>,
     pub gpu: GpuPreference,
+    /// Reuse the local editor window for file-only launches.
+    pub single_instance: bool,
     /// Hand launches to a running Resident Host (`vima --daemon`) when one
     /// listens; otherwise start normally.
     pub use_daemon: bool,
@@ -406,6 +408,7 @@ impl Default for StartupConfig {
             bench_auto_exit_ms: None,
             runtime_lua_dir: None,
             gpu: GpuPreference::Auto,
+            single_instance: false,
             use_daemon: false,
             daemon_pipe: None,
         }
@@ -428,6 +431,7 @@ pub struct CliArgs {
     pub daemon_stop: bool,
     /// `--daemon-status`: print a running Resident Host's status.
     pub daemon_status: bool,
+    pub single_instance: Option<bool>,
     /// `--use-daemon`: launch through a running Resident Host if any.
     pub use_daemon: bool,
     /// `--daemon-pipe <name>`: the Resident Host's pipe.
@@ -511,6 +515,13 @@ impl CliArgs {
                 Some("--daemon") => cli.daemon = true,
                 Some("--daemon-stop") => cli.daemon_stop = true,
                 Some("--daemon-status") => cli.daemon_status = true,
+                Some(flag @ ("--single-instance" | "--new-window")) => {
+                    let enabled = flag == "--single-instance";
+                    if cli.single_instance.is_some_and(|prev| prev != enabled) {
+                        return Err("--single-instance conflicts with --new-window".into());
+                    }
+                    cli.single_instance = Some(enabled);
+                }
                 Some("--use-daemon") => cli.use_daemon = true,
                 Some("--wait") => cli.wait = true,
                 Some("--daemon-pipe") => {
@@ -563,6 +574,9 @@ impl CliArgs {
             config.startup.gpu = gpu;
         }
         config.startup.use_daemon |= self.use_daemon;
+        if let Some(enabled) = self.single_instance {
+            config.startup.single_instance = enabled;
+        }
         if let Some(pipe) = &self.daemon_pipe {
             config.startup.daemon_pipe = Some(pipe.clone());
         }
@@ -1020,6 +1034,27 @@ gpu = 'intel'"
 use_daemon = 'yes'"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn single_instance_flags() {
+        assert!(!StartupConfig::default().single_instance);
+        assert!(
+            Config::from_toml("[startup]\nsingle_instance = true")
+                .unwrap()
+                .startup
+                .single_instance
+        );
+        assert_eq!(
+            cli(&["--single-instance"]).unwrap().single_instance,
+            Some(true)
+        );
+        assert_eq!(cli(&["--new-window"]).unwrap().single_instance, Some(false));
+        assert!(cli(&["--single-instance", "--new-window"]).is_err());
+        assert_eq!(
+            cli(&["--", "--single-instance"]).unwrap().single_instance,
+            None
         );
     }
 

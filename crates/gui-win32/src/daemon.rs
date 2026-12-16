@@ -105,6 +105,10 @@ fn sanitize(user: &str) -> String {
 // ---- Messages ---------------------------------------------------------
 
 pub enum DaemonRequest {
+    Open {
+        paths: Vec<String>,
+        reply: SyncSender<DaemonResponse>,
+    },
     Launch {
         received_at: Instant,
         cwd: PathBuf,
@@ -225,6 +229,7 @@ impl DaemonResponse {
 /// A request as it travels on the pipe.
 #[derive(Clone, Debug, PartialEq)]
 enum WireRequest {
+    Open(Vec<String>),
     Launch {
         cwd: PathBuf,
         args: Vec<String>,
@@ -262,6 +267,13 @@ impl WireRequest {
                     launcher_ipc_ms.map_or(Value::Nil, Value::from),
                 ),
             ],
+            Self::Open(paths) => vec![
+                op("open"),
+                (
+                    "paths".into(),
+                    Value::Array(paths.iter().map(|p| p.as_str().into()).collect()),
+                ),
+            ],
             Self::Status => vec![op("status")],
             Self::Stop => vec![op("stop")],
         }))
@@ -272,6 +284,20 @@ impl WireRequest {
             .as_map()
             .ok_or_else(|| invalid("request is not a map"))?;
         Ok(match field(map, "op").and_then(Value::as_str) {
+            Some("open") => {
+                let paths = field(map, "paths")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| invalid("open without paths"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| Path::new(s).is_absolute() && !s.contains('\0'))
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid("expected absolute file path"))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?;
+                Self::Open(paths)
+            }
             Some("launch") => {
                 let cwd = field(map, "cwd")
                     .and_then(Value::as_str)
@@ -501,6 +527,7 @@ fn serve_request(
             launcher_ipc_ms,
             reply,
         },
+        WireRequest::Open(paths) => DaemonRequest::Open { paths, reply },
         WireRequest::Status => DaemonRequest::Status { reply },
         WireRequest::Stop => DaemonRequest::Stop { reply },
     };
@@ -633,6 +660,20 @@ fn allow_foreground(pipe: &File) {
     }
 }
 
+/// Return false only if the owner exited before the request was sent.
+pub fn try_open(path: &str, paths: Vec<String>) -> io::Result<bool> {
+    let Some(mut pipe) = open(path)? else {
+        return Ok(false);
+    };
+    allow_foreground(&pipe);
+    write_frame(&mut pipe, &WireRequest::Open(paths).encode()?)?;
+    match response(&mut pipe)? {
+        DaemonResponse::Launched => Ok(true),
+        DaemonResponse::Error(message) => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected reply {other:?}"))),
+    }
+}
+
 /// `Ok(None)` when no host listens on `path`.
 pub fn request_status(path: &str) -> io::Result<Option<DaemonStatus>> {
     let Some(mut pipe) = request(path, &WireRequest::Status)? else {
@@ -713,6 +754,7 @@ mod tests {
                 wait: true,
                 launcher_ipc_ms: Some(4.5),
             },
+            WireRequest::Open(vec![r"C:\a b.txt".into()]),
             WireRequest::Status,
             WireRequest::Stop,
         ];
@@ -802,6 +844,7 @@ mod tests {
                                 .unwrap();
                         }
                     }
+                    DaemonRequest::Open { .. } => panic!("unexpected open"),
                     DaemonRequest::Status { reply } => {
                         reply
                             .send(DaemonResponse::Status(DaemonStatus {
@@ -819,6 +862,32 @@ mod tests {
             }
             server
         })
+    }
+
+    #[test]
+    fn single_instance_forwards_only_absolute_paths() {
+        let pipe = test_pipe("single");
+        assert!(!try_open(&pipe, vec![]).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let server = DaemonServer::bind(&pipe, move || {
+            tx.send(()).unwrap();
+        })
+        .unwrap();
+        let files = vec![
+            r"C:\a b\日本 # %.txt".to_owned(),
+            r"D:\other.txt".to_owned(),
+        ];
+        let expected = files.clone();
+        let client = thread::spawn(move || try_open(&pipe, files));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Some(DaemonRequest::Open { paths, reply }) = server.try_recv() else {
+            panic!("expected open")
+        };
+        assert_eq!(paths, expected);
+        reply.send(DaemonResponse::Launched).unwrap();
+        assert!(client.join().unwrap().unwrap());
+        let relative = WireRequest::Open(vec!["relative".into()]).encode().unwrap();
+        assert!(WireRequest::decode(&relative).is_err());
     }
 
     #[test]

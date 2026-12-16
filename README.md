@@ -114,6 +114,9 @@ vima.exe --config path\to\config.toml README.md
 - `--log-startup-timings`: 起動タイミング計測 JSON を出力（`first_present_ms`、`--use-daemon` 時は `launcher_ipc_ms`、WARP からハードウェアへ移行した場合は `hw_gpu_ready_ms` 等を含む）
 - `--delay-gpu-init-ms <ms>`: GPU 初期化遅延をテスト（既定 `0`）
 - `--bench-auto-exit-ms <ms>`: ベンチマーク用の自動終了時間（ms）を指定
+- `--single-instance` で起動すると、以後同じオプションで起動したときに既存のローカルウィンドウを復元して前面に表示します。例えば `vima.exe --single-instance a.txt` に続けて `vima.exe --single-instance b.txt c.txt` を実行すると、同じ Neovim で `b.txt` を表示し、`c.txt` もバッファ一覧に追加します。引数なしなら前面表示のみです。
+- 毎回使う場合は `[startup]` に `single_instance = true` を設定します。`--new-window` でその回だけ別ウィンドウを開けます。相対パスは呼び出し元で解決し、既存セッションの作業ディレクトリは維持します。
+- `--use-daemon`、`--wait`、リモート接続、起動計測、Neovim の起動オプション（`-` や `+` で始まる引数）を指定した場合は再利用しません。`--daemon-pipe` で再利用先を分けられます。
 - `--daemon`: Resident Host として起動（既定無効）
 - `--use-daemon`: 起動中の Resident Host があれば新規セッションを開き、なければ通常起動へフォールバック
 - `--daemon-status` / `--daemon-stop`: 起動中の Resident Host の状態確認 / 終了
@@ -183,6 +186,7 @@ log_startup_timings = false
 delay_gpu_init_ms = 0
 gpu = "auto"
 use_daemon = false
+single_instance = false
 # daemon_pipe = "\\\\.\\pipe\\vima-host-<USERNAME>"
 # bench_auto_exit_ms = 1500
 # runtime_lua_dir = "runtime-lua"
