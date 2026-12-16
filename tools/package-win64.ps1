@@ -15,6 +15,19 @@ try {
     Copy-Item $License "$stage/Neovim-LICENSE.txt"
     Copy-Item README.md $stage
     Copy-Item tools/context-menu.ps1 $stage
+    $source = Join-Path $PSScriptRoot 'explorer'
+    Copy-Item "$source/AppxManifest.xml" $stage
+    $shell = New-Item -ItemType Directory -Path "$stage/explorer"
+    Copy-Item "$source/Vima.ico", "$source/Vima.png" $shell
+    Push-Location $work
+    try {
+        & cl.exe /nologo /std:c++17 /EHsc /utf-8 /W4 /O2 /MT /LD "$source/command.cpp" /link `
+            "/DEF:$source/command.def" "/OUT:$shell/VimaExplorer.dll" "/IMPLIB:$work/command.lib" `
+            shell32.lib shlwapi.lib ole32.lib uuid.lib runtimeobject.lib
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to build the Explorer command' }
+    } finally {
+        Pop-Location
+    }
     $sdk = New-Item -ItemType Directory -Path "$stage/runtime-lua"
     Copy-Item runtime-lua/lua, runtime-lua/plugin $sdk -Recurse
 
@@ -23,6 +36,7 @@ try {
     $root = "$work/unpacked"
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $root)
     foreach ($file in 'context-menu.ps1', 'bin/vima.exe', 'bin/nvim.exe', 'bin/lua51.dll',
+             'AppxManifest.xml', 'explorer/VimaExplorer.dll', 'explorer/Vima.ico', 'explorer/Vima.png',
              'share/nvim/runtime/doc/help.txt', 'runtime-lua/plugin/vima.lua') {
         if (!(Test-Path -LiteralPath "$root/$file" -PathType Leaf)) { throw "Missing $file" }
     }

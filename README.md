@@ -71,18 +71,27 @@ pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
 
 ### Windows x64 版の配布とリリース
 
-[Releases](https://github.com/hat0uma/vima/releases) または [GitHub Actions](https://github.com/hat0uma/vima/actions/workflows/neovim.yml) から `vima-win64.zip` を取得し、フォルダー構成を保ったまま展開して `bin\vima.exe` を起動します。`bin\nvim.exe`、`lib`、`share`、`runtime-lua` を同梱しています。ローカル起動では `--nvim`、`[connection.local].nvim_bin`、同梱版、PATH の順で Neovim を選びます。
+[Releases](https://github.com/hat0uma/vima/releases) または [GitHub Actions](https://github.com/hat0uma/vima/actions/workflows/neovim.yml) から配布形式を選びます。
+
+- **インストーラー** `vima-win64-setup.exe` を実行すると、現在のユーザー向けに `%LOCALAPPDATA%\Programs\Vima` にインストールし、スタートメニューに追加します。右クリックメニューの登録はセットアップ時に選べます。更新時は Vima を終了して新しいインストーラーを実行します。削除は Windows の「インストールされているアプリ」から行います。
+- **ポータブル版** `vima-win64.zip` をフォルダー構成を保ったまま展開して `bin\vima.exe` を起動します。
+
+どちらも `bin\nvim.exe`、`lib`、`share`、`runtime-lua` を同梱しています。ローカル起動では `--nvim`、`[connection.local].nvim_bin`、同梱版、PATH の順で Neovim を選びます。
 
 [Vima Windows](.github/workflows/neovim.yml) は `main` への push、PR、手動実行で Vima と[パッチ版 Neovim](tools/neovim/terminal-width.patch) をビルドします。テストに加えて ZIP を展開し、同梱版 Neovim と Lua SDK で起動できたことを確認してから成果物を保存します。
 
+ローカルで配布物を作る場合は、x64 の MSVC 開発環境で PowerShell 7 から `./tools/package-win64.ps1` を実行します。続いて Inno Setup の `ISCC.exe` を PATH に追加し、`./tools/build-installer.ps1` を実行すると、同じ ZIP からインストーラーを生成します。
+
 ### エクスプローラーの「Vima で開く」
 
-ZIP を常用する場所に展開し、そのフォルダーで PowerShell から `./context-menu.ps1` を実行します。現在のユーザーに登録され、既定のアプリは変わりません。Windows 11 では右クリック後に「その他のオプションを確認」を選びます。
+ポータブル版では、展開先で PowerShell から `./context-menu.ps1` を実行します。現在のユーザーに登録され、既定のアプリは変わりません。
+
+Windows 11 で開発者モードが有効なら、右クリック直後のメニューに「Vima で開く」が表示されます。ZIP に同梱した未署名の拡張を登録できない場合は、従来のメニュー（「その他のオプションを確認」）に登録します。スクリプトは開発者モードの設定を変更しません。
 
 - ファイルを右クリックすると、そのファイルを開きます。
 - フォルダーまたはその背景を右クリックすると、その場所を作業ディレクトリにした新しいウィンドウを開きます。
 
-移動後は新しい場所で再登録してください。解除するには、展開先を削除する前に `./context-menu.ps1 -Remove` を実行します。
+ポータブル版は移動や削除の前に `./context-menu.ps1 -Remove` で登録を解除してください。移動後は新しい場所で再登録します。
 
 ### Release Please
 

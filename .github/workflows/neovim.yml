@@ -72,9 +72,24 @@ jobs:
       - name: Package and launch the extracted application
         run: ./tools/package-win64.ps1
 
+      - name: Build the per-user installer
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) {
+            choco install innosetup --version=6.4.3 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          ./tools/build-installer.ps1 -Compiler $compiler
+
       - uses: actions/upload-artifact@v7
         with:
           path: target/vima-win64.zip
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: target/vima-win64-setup.exe
           archive: false
           if-no-files-found: error
 
@@ -107,7 +122,7 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  attach-zip:
+  attach-packages:
     needs: release-please
     if: needs.release-please.outputs.created == 'true'
     runs-on: ubuntu-latest
@@ -135,11 +150,18 @@ jobs:
           run-id: ${{ steps.build.outputs.run_id }}
           name: vima-win64.zip
           skip-decompress: true
-      - name: Publish the tested ZIP
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.build.outputs.run_id }}
+          name: vima-win64-setup.exe
+          skip-decompress: true
+      - name: Publish the ZIP and installer
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.release-please.outputs.tag }}
         run: |
           unzip -tq vima-win64.zip
-          gh release upload "$TAG" vima-win64.zip --clobber
+          test -s vima-win64-setup.exe
+          gh release upload "$TAG" vima-win64.zip vima-win64-setup.exe --clobber
