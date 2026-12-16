@@ -1713,6 +1713,7 @@ fn runtime_dir() -> Option<PathBuf> {
     let dir = exe.parent()?;
     [
         dir.join("runtime-lua"),
+        dir.join("../runtime-lua"),
         dir.join("../../runtime-lua"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../runtime-lua"),
     ]

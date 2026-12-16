@@ -293,7 +293,7 @@ impl TryFrom<String> for CodeRange {
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionTarget {
     Local {
-        #[serde(default = "default_nvim_bin")]
+        #[serde(default = "default_local_nvim_bin")]
         nvim_bin: String,
         #[serde(default)]
         extra_args: Vec<String>,
@@ -320,10 +320,23 @@ fn default_nvim_bin() -> String {
     "nvim".into()
 }
 
+fn default_local_nvim_bin() -> String {
+    #[cfg(windows)]
+    if let Ok(exe) = env::current_exe() {
+        let bundled = exe.with_file_name("nvim.exe");
+        if bundled.is_file()
+            && let Some(path) = bundled.to_str()
+        {
+            return path.to_owned();
+        }
+    }
+    default_nvim_bin()
+}
+
 impl Default for ConnectionTarget {
     fn default() -> Self {
         Self::Local {
-            nvim_bin: default_nvim_bin(),
+            nvim_bin: default_local_nvim_bin(),
             extra_args: Vec::new(),
         }
     }

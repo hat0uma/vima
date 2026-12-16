@@ -1,15 +1,11 @@
-name: Patched Neovim
+name: Vima Windows
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - .github/workflows/neovim.yml
-      - tools/neovim/**
+    branches: [main]
+    tags: ['v*']
   pull_request:
-    paths:
-      - .github/workflows/neovim.yml
-      - tools/neovim/**
 
 permissions:
   contents: read
@@ -68,10 +64,37 @@ jobs:
           & $env:VIMA_TEST_NVIM --clean --headless -c "if !has('term_ignore_cellwidths') | cquit | endif" -c 'qa!'
           cargo test --locked -p gui-core --test grid_live_integration
 
+      - name: Test and build Vima
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --lib --bins
+          cargo build --locked --release -p gui-win32
+
+      - name: Package and launch the extracted application
+        run: ./tools/package-win64.ps1
+
       - uses: actions/upload-artifact@v7
         with:
-          name: nvim-vima-win64
+          path: target/vima-win64.zip
+          archive: false
           if-no-files-found: error
-          path: |
-            target/nvim-ci/dist/
-            !target/nvim-ci/dist/**/*.pdb
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vima-win64.zip
+          skip-decompress: true
+      - name: Publish the tested ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          unzip -tq vima-win64.zip
+          gh release create "$TAG" vima-win64.zip --verify-tag --generate-notes
