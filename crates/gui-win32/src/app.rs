@@ -628,6 +628,11 @@ impl SessionState {
             }
             Core::ImeDirective(d) => self.directive(d),
             Core::BrowserAction(action) => {
+                if let BrowserHostAction::Hide { id } | BrowserHostAction::Close { id } = action
+                    && self.browser_capture == Some(id)
+                {
+                    self.browser_capture = None;
+                }
                 if matches!(action, BrowserHostAction::Focus { .. }) {
                     let active_hwnds: Vec<HWND> = self
                         .windows
@@ -947,7 +952,9 @@ impl SessionState {
         };
         let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
         let mods = input::modifiers();
-        if input::is_host_reserved_shortcut(vk, mods) {
+        if input::is_host_reserved_shortcut(vk, mods)
+            || (self.browser.has_focus().is_some() && input::is_browser_focus_escape(vk, mods))
+        {
             self.reserved_shortcut(id, vk);
             return true;
         }
@@ -966,7 +973,8 @@ impl SessionState {
         }
     }
 
-    /// Alt+F4 closes the OS window; Ctrl+Shift+D detaches the current Neovim
+    /// Alt+F4 closes the OS window; Ctrl+\ returns focus from an embedded
+    /// browser back to Neovim; Ctrl+Shift+D detaches the current Neovim
     /// window or re-attaches a detached one. Also used for shortcuts that
     /// WebView2 reported through `AcceleratorKeyPressed`.
     fn reserved_shortcut(&mut self, id: WindowId, vk: VIRTUAL_KEY) {
@@ -976,6 +984,21 @@ impl SessionState {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             return;
+        }
+        if matches!(vk, VK_OEM_5 | VK_OEM_102) {
+            self.browser_capture = None;
+            self.browser.blur();
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+            return;
+        }
+        if self.browser.has_focus().is_some() {
+            self.browser_capture = None;
+            self.browser.blur();
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
         }
         if self.windows[&id].ime.in_composition {
             ime::complete_composition(hwnd);

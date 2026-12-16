@@ -243,7 +243,12 @@ single_instance = false
 | :--- | :--- |
 | `:VimaDetachWindow [winid]` | カレント（または指定 `winid`）ウィンドウを別 OS ウィンドウへ分離 |
 | `:VimaReattachWindow [winid]` | 分離したウィンドウを Neovim へ再統合 |
-| `:VimaBrowserOpen <url>` | 内蔵ブラウザで指定 URL を開く |
+| `:VimaBrowserOpen [--window\|--vsplit\|--split\|--pane\|--tab\|--float] <url>` | 内蔵ブラウザで指定 URL を開く（既定 `--window`。`--vsplit` / `--split` / `--pane` / `--tab` は専用バッファ `vima://browser/<id>` として開き、別バッファへの切替で自動非表示、再表示で復活、`:bd` で終了。WebView フォーカス中は `Ctrl+\` で Neovim へフォーカスを戻せる） |
+| `:VimaBrowserClose [id]` | 現在ウィンドウ（または指定 `id` / 直近）のブラウザを閉じる |
+| `:VimaBrowserDetach [id]` | 埋め込みブラウザを独立 OS ウィンドウへ分離 |
+| `:VimaBrowserAttach [--pane\|--vsplit\|--split\|--tab\|--float] [id]` | 独立ウィンドウ・非表示ブラウザを同一ウィンドウ内へ戻す |
+| `:VimaBrowserFocus [id]` | ブラウザへフォーカスを移す（プロキシバッファ上では `<CR>` でも可） |
+| `:VimaBrowserList` | 開いているブラウザ一覧を表示 |
 
 ### `require('vima.browser')` API
 
@@ -253,15 +258,20 @@ local browser = require("vima.browser")
 -- ライフサイクル
 local id, err = browser.open({
   url = "https://example.org", -- または html = "<h1>Hello</h1>", base_url = "..."
-  mode = "window",             -- "window" | "pane" | "float"
+  mode = "window",             -- "window" | "pane" | "float" | "hidden"
+  -- layout = "vsplit",        -- "window" | "vsplit" | "split" | "pane" | "tab" | "float"（ペイン系は専用バッファと連動）
   -- winid = 1000, bounds = { row = 1, col = 1, width = 80, height = 24 },
+  -- on_anchor_lost = "hide",  -- "detach" (既定) | "hide"
   -- allow_js = false, allow_web_message = false, allowed_origins = {},
   -- on_event = function(ev) ... end,
 })
 browser.focus(id)
-browser.attach(id, { mode = "pane", winid = vim.api.nvim_get_current_win() })
+browser.hide(id)
+browser.attach(id, { layout = "vsplit" }) -- または { mode = "pane", winid = vim.api.nvim_get_current_win() }
 browser.detach(id)
 browser.close(id)
+local items = browser.list()              -- アクティブなブラウザ一覧
+local cur_id = browser.get_by_win(0)      -- 現在ウィンドウのブラウザ ID
 
 -- コンテンツ操作
 browser.navigate(id, "https://neovim.io")

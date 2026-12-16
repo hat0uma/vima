@@ -2319,7 +2319,7 @@ fn resolve_browser_anchor(
 ) -> Option<(WindowId, RectF)> {
     use gui_platform::BrowserMode;
     match *mode {
-        BrowserMode::Window => None,
+        BrowserMode::Window | BrowserMode::Hidden => None,
         BrowserMode::Pane { grid_id, winid } => {
             let surface = surfaces.iter().find(|s| {
                 (winid != 0 && s.winid == Some(winid))

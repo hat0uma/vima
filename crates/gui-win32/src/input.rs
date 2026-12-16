@@ -23,6 +23,12 @@ pub fn is_host_reserved_shortcut(vk: VIRTUAL_KEY, mods: Modifiers) -> bool {
     (vk == VK_F4 && mods.alt) || (vk == VK_D && mods.ctrl && mods.shift && !mods.alt && !mods.meta)
 }
 
+/// Shortcuts intercepted only while an embedded WebView2 has focus to return
+/// keyboard and IME focus back to Neovim (`Ctrl+\` on US and JIS layouts).
+pub fn is_browser_focus_escape(vk: VIRTUAL_KEY, mods: Modifiers) -> bool {
+    matches!(vk, VK_OEM_5 | VK_OEM_102) && mods.ctrl && !mods.alt && !mods.shift && !mods.meta
+}
+
 fn symbol(vk: VIRTUAL_KEY, mods: Modifiers) -> Option<char> {
     if (VK_A.0..=VK_Z.0).contains(&vk.0) {
         let letter = vk.0 as u8 as char;
@@ -182,6 +188,16 @@ mod tests {
         }
         assert!(is_host_reserved_shortcut(
             VK_D,
+            Modifiers {
+                shift: true,
+                ..ctrl
+            }
+        ));
+        assert!(is_browser_focus_escape(VK_OEM_5, ctrl));
+        assert!(is_browser_focus_escape(VK_OEM_102, ctrl));
+        assert!(!is_browser_focus_escape(VK_OEM_5, none));
+        assert!(!is_browser_focus_escape(
+            VK_OEM_5,
             Modifiers {
                 shift: true,
                 ..ctrl

@@ -448,6 +448,26 @@ fn live_webview2_lazy_init_modes_and_teardown() {
     if let Some(red) = is_red(screen_pixel(hwnd, 50, 40)) {
         assert!(red, "pane content back at the pane rectangle");
     }
+    // Hide removes the visual without reloading or losing DOM state; re-attach restores it.
+    h.act(A::Hide { id });
+    settle(&mut h.host, &h.log, 300);
+    if let Some(red) = is_red(screen_pixel(hwnd, 50, 40)) {
+        assert!(!red, "hidden browser is no longer drawn");
+    }
+    assert_eq!(h.eval(id, "window.__keep"), (true, Some("99".into())));
+    h.act(A::Attach {
+        id,
+        mode: BrowserMode::Pane {
+            grid_id: 2,
+            winid: 1000,
+        },
+        window_id: WindowId::MAIN,
+        bounds: Some(pane),
+    });
+    settle(&mut h.host, &h.log, 400);
+    if let Some(red) = is_red(screen_pixel(hwnd, 50, 40)) {
+        assert!(red, "re-attached browser is drawn again");
+    }
     assert_eq!(attach_failures(&h.log.borrow()), Vec::<String>::new());
     assert_eq!(navigations_completed(&h.log.borrow(), id), 2, "no reloads");
 

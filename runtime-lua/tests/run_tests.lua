@@ -131,6 +131,11 @@ run_test("1. plugin/vima.lua lazy load & vima._attach (NFR-4 / T10)", function()
   assert_true(cmds.VimaDetachWindow ~= nil, "VimaDetachWindow command registered")
   assert_true(cmds.VimaReattachWindow ~= nil, "VimaReattachWindow command registered")
   assert_true(cmds.VimaBrowserOpen ~= nil, "VimaBrowserOpen command registered")
+  assert_true(cmds.VimaBrowserClose ~= nil, "VimaBrowserClose command registered")
+  assert_true(cmds.VimaBrowserDetach ~= nil, "VimaBrowserDetach command registered")
+  assert_true(cmds.VimaBrowserAttach ~= nil, "VimaBrowserAttach command registered")
+  assert_true(cmds.VimaBrowserFocus ~= nil, "VimaBrowserFocus command registered")
+  assert_true(cmds.VimaBrowserList ~= nil, "VimaBrowserList command registered")
 
   -- Requiring vima itself must not emit any RPC or initialize browser
   local vima = require("vima")
@@ -906,6 +911,135 @@ run_test("7. Automatic cell widths: merge, conflicts, atomic apply, has() gate, 
     "0 { { 8251, 8251, 2 } } vima_cellwidths:nil,vima_cellwidths_applied:2",
     "deferred until VimEnter, newest widths only"
   )
+end)
+
+--------------------------------------------------------------------------------
+-- Test 8: Proxy-buffer browser pane lifecycle, buffer switching & user commands
+--------------------------------------------------------------------------------
+run_test("8. Browser proxy buffer switching, hide/reattach & commands (FR-2)", function()
+  local vima = require("vima")
+  local browser = vima.browser
+
+  local next_bid = 500
+  request_handler = function(_chan, method, args)
+    if method == "vima_browser_cmd" then
+      local payload = args[1]
+      if payload.op == "open" then
+        next_bid = next_bid + 1
+        return { ok = true, id = next_bid }
+      end
+      return { ok = true }
+    end
+    return { ok = true }
+  end
+
+  vima._attach(99, 20, { browser_allowed = true })
+  vim.cmd("silent! only!")
+  local orig_win = vim.api.nvim_get_current_win()
+  local orig_buf = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_lines(orig_buf, 0, -1, false, { "original file content" })
+  vim.api.nvim_win_set_buf(orig_win, orig_buf)
+  reset_rpc_log()
+
+  -- 1) :VimaBrowserOpen --pane replaces current window with a proxy buffer, leaving orig_buf intact
+  vim.cmd("VimaBrowserOpen --pane https://example.org")
+  local reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "one open request sent")
+  assert_eq(reqs[1].args[1].op, "open", "op == open")
+  assert_eq(reqs[1].args[1].opts.mode, "pane", "pane mode")
+  assert_eq(reqs[1].args[1].opts.winid, orig_win, "bound to current window")
+  assert_eq(reqs[1].args[1].opts.on_anchor_lost, "hide", "proxy pane hides on anchor loss")
+
+  local bid1 = browser.get_by_win(orig_win)
+  assert_eq(bid1, 501, "browser tracked on orig_win")
+  local proxy_buf = vim.api.nvim_win_get_buf(orig_win)
+  assert_true(proxy_buf ~= orig_buf, "proxy buffer created instead of overwriting orig_buf")
+  assert_eq(vim.bo[proxy_buf].filetype, "vima-browser", "proxy filetype set")
+  assert_eq(browser.get_by_buf(proxy_buf), bid1, "get_by_buf returns bid1")
+  assert_eq(#browser.list(), 1, "browser.list has 1 entry")
+
+  -- 2) Switching to another buffer in the same window hides the WebView automatically
+  reset_rpc_log()
+  vim.api.nvim_win_set_buf(orig_win, orig_buf)
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "switching away emits exactly one hide")
+  assert_eq(reqs[1].args[1].op, "hide", "op == hide")
+  assert_eq(reqs[1].args[1].id, bid1, "hide targets bid1")
+  assert_eq(browser.list()[1].mode, "hidden", "mode updated to hidden")
+
+  -- 3) Switching back to the proxy buffer (in a new split) re-attaches the WebView there
+  reset_rpc_log()
+  vim.cmd("vsplit")
+  local split_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(split_win, proxy_buf)
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "showing proxy buffer re-attaches once")
+  assert_eq(reqs[1].args[1].op, "attach", "op == attach")
+  assert_eq(reqs[1].args[1].opts.mode, "pane", "re-attached as pane")
+  assert_eq(reqs[1].args[1].opts.winid, split_win, "attached to split_win")
+  assert_eq(browser.list()[1].mode, "pane", "mode back to pane")
+  assert_eq(browser.list()[1].winid, split_win, "winid updated to split_win")
+
+  -- 4) :bdelete on the proxy buffer closes the browser cleanly
+  reset_rpc_log()
+  vim.api.nvim_buf_delete(proxy_buf, { force = true })
+  flush_scheduled()
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "deleting proxy buffer emits close")
+  assert_eq(reqs[1].args[1].op, "close", "op == close")
+  assert_eq(reqs[1].args[1].id, bid1, "close targets bid1")
+  assert_eq(#browser.list(), 0, "browser removed from list")
+
+  -- 5) :VimaBrowserOpen --vsplit, :VimaBrowserDetach, :VimaBrowserAttach --pane, :VimaBrowserClose
+  vim.cmd("silent! only!")
+  reset_rpc_log()
+  vim.cmd("VimaBrowserOpen --vsplit https://vsplit.example")
+  assert_eq(#vim.api.nvim_tabpage_list_wins(0), 2, "--vsplit created a new split")
+  local bid2 = browser.get_by_win(0)
+  assert_eq(bid2, 502, "vsplit browser id")
+  local buf2 = vim.api.nvim_get_current_buf()
+
+  reset_rpc_log()
+  vim.cmd("VimaBrowserDetach")
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "detach sent once without closing")
+  assert_eq(reqs[1].args[1].op, "detach", "op == detach")
+  assert_eq(browser.list()[1].mode, "window", "detached to standalone window")
+  assert_false(vim.api.nvim_buf_is_valid(buf2), "proxy buffer cleaned up on detach")
+
+  reset_rpc_log()
+  vim.cmd("VimaBrowserAttach --pane")
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "attach sent once (no duplicate from BufWinEnter)")
+  assert_eq(reqs[1].args[1].op, "attach", "op == attach")
+  assert_eq(reqs[1].args[1].opts.mode, "pane", "attached as pane")
+  assert_eq(browser.list()[1].mode, "pane", "state updated to pane")
+
+  reset_rpc_log()
+  vim.cmd("VimaBrowserClose")
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "close sent once")
+  assert_eq(reqs[1].args[1].op, "close", "op == close")
+  assert_eq(#browser.list(), 0, "list empty after close")
+
+  -- 6) :VimaBrowserOpen --float opens with auto-computed positive bounds
+  reset_rpc_log()
+  vim.cmd("VimaBrowserOpen --float https://float.example")
+  reqs = find_requests("vima_browser_cmd")
+  assert_eq(#reqs, 1, "float open sent")
+  assert_eq(reqs[1].args[1].opts.mode, "float", "float mode")
+  assert_true(
+    reqs[1].args[1].opts.bounds ~= nil
+      and reqs[1].args[1].opts.bounds.width > 0
+      and reqs[1].args[1].opts.bounds.height > 0,
+    "float bounds populated"
+  )
+  vim.cmd("VimaBrowserClose")
+
+  vim.cmd("silent! only!")
+  request_handler = nil
 end)
 
 -- Restore mocks

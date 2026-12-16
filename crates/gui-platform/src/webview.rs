@@ -11,6 +11,7 @@ pub enum BrowserMode {
     Window,
     Pane { grid_id: u64, winid: i64 },
     Float { anchor_grid: u64, rect: RectF },
+    Hidden,
 }
 
 #[derive(Clone, Debug, PartialEq)]

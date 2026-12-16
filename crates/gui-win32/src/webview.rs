@@ -173,6 +173,7 @@ struct Browser {
     /// from them in the parent window's client area.
     core_rect: Option<RectF>,
     rect: Option<RECT>,
+    hidden: bool,
     live: Option<Live>,
     options: BrowserOpenOptions,
     queued: Vec<BrowserHostAction>,
@@ -289,11 +290,15 @@ fn detach_visual(stacks: &mut HashMap<WindowId, Vec<StackEntry>>, b: &Browser) -
     }
 }
 fn apply_bounds(b: &Browser) -> Result<()> {
-    let rect = match &b.placement {
-        Placement::Embedded { .. } => b.rect,
-        Placement::Standalone { hwnd, .. } => Some(client_rect(*hwnd)),
-    }
-    .filter(|r| r.right > r.left && r.bottom > r.top);
+    let rect = if b.hidden {
+        None
+    } else {
+        match &b.placement {
+            Placement::Embedded { .. } => b.rect,
+            Placement::Standalone { hwnd, .. } => Some(client_rect(*hwnd)),
+        }
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+    };
     unsafe {
         if let Some(r) = rect {
             b.visual.SetOffsetX2(r.left as f32)?;
@@ -580,9 +585,10 @@ impl WebView2Host {
             env: RefCell::default(),
             tracking_leave: Cell::new(false),
         });
+        let hidden = matches!(options.mode, BrowserMode::Hidden);
         let embedded = match options.mode {
             BrowserMode::Window => None,
-            BrowserMode::Pane { .. } => Some(false),
+            BrowserMode::Pane { .. } | BrowserMode::Hidden => Some(false),
             BrowserMode::Float { .. } => Some(true),
         };
         let placed = (|| -> Result<(IDCompositionVisual, Placement)> {
@@ -597,6 +603,11 @@ impl WebView2Host {
                 _ => {
                     let title = options.title.as_deref().unwrap_or("vima browser");
                     let (hwnd, target) = create_standalone(&shared, title, &dcomp)?;
+                    if hidden {
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
                     Placement::Standalone { hwnd, target }
                 }
             };
@@ -619,6 +630,7 @@ impl WebView2Host {
             visual,
             core_rect: None,
             rect: None,
+            hidden,
             placement,
             live: None,
             options,
@@ -692,7 +704,16 @@ impl WebView2Host {
         let Some(b) = self.browsers.get(&id) else {
             return Ok(());
         };
-        if b.placement.standalone().is_some() {
+        if let Some(hwnd) = b.placement.standalone() {
+            let b = self.browsers.get_mut(&id).unwrap();
+            if b.hidden {
+                b.hidden = false;
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                apply_bounds(b)?;
+                self.commit()?;
+            }
             return Ok(());
         }
         let dcomp = self.dcomp.clone().ok_or(E_UNEXPECTED)?;
@@ -702,8 +723,13 @@ impl WebView2Host {
             .clone()
             .unwrap_or_else(|| "vima browser".into());
         let shared = b.shared.clone();
+        let old_hidden = b.hidden;
         let (hwnd, target) = create_standalone(&shared, &title, &dcomp)?;
+        self.browsers.get_mut(&id).unwrap().hidden = false;
         if let Err(e) = self.move_to(id, Placement::Standalone { hwnd, target }, None, None) {
+            if let Some(b) = self.browsers.get_mut(&id) {
+                b.hidden = old_hidden;
+            }
             shared.standalone.set(HWND::default());
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -717,6 +743,56 @@ impl WebView2Host {
             unsafe {
                 let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
             }
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self, id: BrowserId, windows: &HashMap<WindowId, WindowRecord>) -> Result<()> {
+        let Some(b) = self.browsers.get(&id) else {
+            return Ok(());
+        };
+        let return_focus_hwnd = match b.placement {
+            Placement::Embedded { hwnd, .. } if self.focused == Some(id) => Some(hwnd),
+            _ => None,
+        };
+        let standalone_hwnd = b.placement.standalone();
+        let reparent_to_main = match b.placement {
+            Placement::Embedded { window, .. } if window != WindowId::MAIN => {
+                windows.get(&WindowId::MAIN).map(|rec| Placement::Embedded {
+                    window: WindowId::MAIN,
+                    hwnd: rec.hwnd,
+                    parent: rec.surface.embedded_root_visual().clone(),
+                    float: false,
+                })
+            }
+            _ => None,
+        };
+        if self.focused == Some(id) {
+            self.set_focus(id, false);
+        }
+        if self.hovered == Some(id) {
+            self.hovered = None;
+        }
+        if let Some(hwnd) = return_focus_hwnd {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+        if let Some(placement) = reparent_to_main {
+            self.browsers.get_mut(&id).unwrap().hidden = true;
+            let _ = self.move_to(id, placement, None, None);
+        } else {
+            let b = self.browsers.get_mut(&id).unwrap();
+            b.hidden = true;
+            b.core_rect = None;
+            b.rect = None;
+            if let Some(hwnd) = standalone_hwnd {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            apply_bounds(b)?;
+            self.commit()?;
         }
         Ok(())
     }
@@ -741,11 +817,13 @@ impl WebView2Host {
             && f == float
         {
             let b = self.browsers.get_mut(&id).unwrap();
+            b.hidden = false;
             (b.core_rect, b.rect) = (core_rect, rect);
             apply_bounds(b)?;
             return self.commit();
         }
         let old_standalone = b.placement.standalone();
+        let old_hidden = b.hidden;
         let live = b.live.is_some();
         let placement = Placement::Embedded {
             window,
@@ -753,7 +831,13 @@ impl WebView2Host {
             parent: rec.surface.embedded_root_visual().clone(),
             float,
         };
-        self.move_to(id, placement, core_rect, rect)?;
+        self.browsers.get_mut(&id).unwrap().hidden = false;
+        if let Err(e) = self.move_to(id, placement, core_rect, rect) {
+            if let Some(b) = self.browsers.get_mut(&id) {
+                b.hidden = old_hidden;
+            }
+            return Err(e);
+        }
         if let Some(hwnd) = old_standalone {
             if live {
                 unsafe {
@@ -799,6 +883,9 @@ impl WebView2Host {
         let Some(b) = self.browsers.get(&id) else {
             return;
         };
+        if b.hidden {
+            return;
+        }
         let Some(live) = &b.live else {
             return self
                 .browsers
@@ -952,6 +1039,7 @@ impl WebView2Host {
         let Some(b) = self.browsers.get_mut(&id) else {
             return;
         };
+        b.hidden = false;
         b.core_rect = Some(bounds);
         if let Placement::Embedded { window, .. } = b.placement
             && let Some(rec) = windows.get(&window)
@@ -1043,6 +1131,15 @@ impl BrowserHostBridge for WebView2Host {
                         }
                         return;
                     }
+                    BrowserMode::Hidden => {
+                        if let Err(e) = self.hide(id, windows) {
+                            (self.sink)(Command::BrowserHostAttachFailed {
+                                id,
+                                reason: message(&e),
+                            });
+                        }
+                        return;
+                    }
                     BrowserMode::Pane { .. } => false,
                     BrowserMode::Float { .. } => true,
                 };
@@ -1063,6 +1160,11 @@ impl BrowserHostBridge for WebView2Host {
                         id,
                         reason: message(&e),
                     });
+                }
+            }
+            BrowserHostAction::Hide { id } => {
+                if let Err(e) = self.hide(id, windows) {
+                    log::warn!("Browser {id:?} hide failed: {}", message(&e));
                 }
             }
             BrowserHostAction::UpdateBounds { id, bounds } => {
@@ -1102,6 +1204,9 @@ impl BrowserHostBridge for WebView2Host {
         }
         let mut changed = false;
         for b in self.browsers.values_mut() {
+            if b.hidden {
+                continue;
+            }
             let Placement::Embedded { window, .. } = b.placement else {
                 continue;
             };
@@ -1132,6 +1237,13 @@ impl BrowserHostBridge for WebView2Host {
             .map(|(id, _)| *id)
             .collect();
         for browser in ids {
+            if self.browsers.get(&browser).is_some_and(|b| b.hidden) {
+                if let Some(b) = self.browsers.get(&browser) {
+                    let _ = detach_visual(&mut self.stacks, b);
+                }
+                let _ = self.commit();
+                continue;
+            }
             if let Err(e) = self.detach(browser) {
                 log::warn!("Browser {browser:?} lost its window: {}", message(&e));
                 self.close(browser);
@@ -1144,7 +1256,7 @@ impl BrowserHostBridge for WebView2Host {
         let Some(b) = self.browsers.get_mut(&id) else {
             return false;
         };
-        if !matches!(b.placement, Placement::Embedded { .. }) || b.live.is_none() {
+        if b.hidden || !matches!(b.placement, Placement::Embedded { .. }) || b.live.is_none() {
             return false;
         }
         let Some((mut kind, data)) = mouse_event(&mouse) else {
@@ -1200,7 +1312,7 @@ impl BrowserHostBridge for WebView2Host {
         let Some(b) = self.browsers.get(&id) else {
             return false;
         };
-        if !matches!(b.placement, Placement::Embedded { .. }) {
+        if b.hidden || !matches!(b.placement, Placement::Embedded { .. }) {
             return false;
         }
         let Some(r) = b.rect else {
@@ -1414,8 +1526,11 @@ fn register(
                 let mut vk = 0;
                 a.VirtualKey(&mut vk)?;
                 let vk = VIRTUAL_KEY(vk as u16);
-                // Only host shortcuts are taken; WebView2 handles all else.
-                if input::is_host_reserved_shortcut(vk, input::modifiers()) {
+                // Only host shortcuts (and focus escape from embedded WebView2) are taken.
+                let mods = input::modifiers();
+                if input::is_host_reserved_shortcut(vk, mods)
+                    || input::is_browser_focus_escape(vk, mods)
+                {
                     a.SetHandled(true)?;
                     w(&mut |s| s.note(Note::Reserved(s.id, vk)));
                 }
