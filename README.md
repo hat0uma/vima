@@ -76,6 +76,8 @@ pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
 - **インストーラー** `vima-win64-setup.exe` を実行すると、現在のユーザー向けに `%LOCALAPPDATA%\Programs\Vima` にインストールし、スタートメニューに追加します。右クリックメニューの登録はセットアップ時に選べます。更新時は Vima を終了して新しいインストーラーを実行します。削除は Windows の「インストールされているアプリ」から行います。
 - **ポータブル版** `vima-win64.zip` をフォルダー構成を保ったまま展開して `bin\vima.exe` を起動します。
 
+インストーラーでは、既定でユーザーの PATH の末尾に `bin` を追加します。新しく開いたターミナルから `vima` を実行でき、同梱の `nvim` も検索対象になります。セットアップでチェックを外すかアンインストールすると、このインストーラーが追加した項目だけを削除します。
+
 どちらも `bin\nvim.exe`、`lib`、`share`、`runtime-lua` を同梱しています。ローカル起動では `--nvim`、`[connection.local].nvim_bin`、同梱版、PATH の順で Neovim を選びます。
 
 [Vima Windows](.github/workflows/neovim.yml) は `main` への push、PR、手動実行で Vima と[パッチ版 Neovim](tools/neovim/terminal-width.patch) をビルドします。テストに加えて ZIP を展開し、同梱版 Neovim と Lua SDK で起動できたことを確認してから成果物を保存します。
