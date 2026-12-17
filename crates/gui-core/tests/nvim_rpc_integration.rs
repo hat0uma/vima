@@ -95,6 +95,63 @@ fn quit(client: &RpcClient, rx: &Receiver<RpcIncoming>) {
     client.shutdown();
 }
 
+/// The first screen of a local Neovim must not wait behind a large reply
+/// while startup Lua runs. Over a synchronous stdio pipe libuv wrote one chunk
+/// per event-loop turn, so an early `nvim_get_api_info` (~32 KiB) held the
+/// first `flush` back until the Lua below had finished.
+#[cfg(windows)]
+#[test]
+fn first_flush_is_not_held_behind_an_early_reply() {
+    let busy = |seconds: f64| {
+        format!("local t = vim.uv.hrtime() while vim.uv.hrtime() - t < {seconds} * 1e9 do end")
+    };
+    let args = [
+        "--clean".to_owned(),
+        "--cmd".to_owned(),
+        format!("lua {}", busy(0.3)),
+        "--cmd".to_owned(),
+        format!(
+            "autocmd UIEnter * ++once lua vim.schedule(function() {} end)",
+            busy(1.5)
+        ),
+    ];
+    let stream = connect(
+        &ConnectionTarget::default(),
+        Some(("nvim".into(), args.map(Into::into).into())),
+        None,
+        None,
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let client = RpcClient::new(stream, 1, tx);
+    let started = Instant::now();
+    client
+        .send_ui_attach(80, 24, vec![("ext_linegrid".into(), true.into())])
+        .unwrap();
+    let first_flush = std::thread::scope(|scope| {
+        let reply = scope.spawn(|| client.call("nvim_get_api_info", vec![], TIMEOUT));
+        let first_flush = loop {
+            let event = rx.recv_timeout(TIMEOUT).unwrap();
+            if let RpcIncoming::Notification { method, params, .. } = event
+                && method == "redraw"
+                && parse_redraw_params(&params)
+                    .iter()
+                    .any(|e| matches!(e, RedrawEvent::Flush))
+            {
+                break started.elapsed();
+            }
+        };
+        assert!(reply.join().unwrap().is_ok());
+        first_flush
+    });
+    // 0.3 s of startup Lua plus slack; the scheduled 1.5 s ends at ~1.8 s.
+    assert!(
+        first_flush < Duration::from_millis(1200),
+        "first flush after {first_flush:?}"
+    );
+    quit(&client, &rx);
+}
+
 #[test]
 fn embedded_multigrid_edits_reach_committed_rows() {
     let (client, rx) = embedded();
