@@ -20,8 +20,8 @@
 
 .PARAMETER Scenario
     clean   nvim --clean
-    busy    tools/bench/busy-startup.lua: 30 ms of config work and 40 ms after
-            the first frame
+    busy    tools/bench/busy-startup.lua: 30 ms of config work that lets the
+            event loop poll, and 40 ms after the first frame
     config  your own Neovim config
 #>
 [CmdletBinding()]
