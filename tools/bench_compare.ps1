@@ -11,9 +11,10 @@
                            cursor move shows
       idle_key_latency_ms  `j` pressed a second later, with Neovim idle: press
                            until the cursor move shows
-    Windows delays frames of a window that is not in the foreground, so key
-    times are only typing latency when the window had focus; the report
-    says how often it did not.
+    Windows delays frames of a window that is not in the foreground, and of
+    every window while the displays are off, so key times are only typing
+    latency with the window focused and the screen on; the report says how
+    often the window lacked focus.
     With -Base the two builds run alternately and the report shows the
     difference. Nothing fails on a slowdown; the report is for a reviewer.
 
@@ -145,7 +146,7 @@ foreach ($s in $Scenario) {
 }
 if ($background) {
     $lines.Add("")
-    $lines.Add("Keys went to a background window in $background of $keyRuns runs. Windows delays its frames, so key times run high and compare only between builds.")
+    $lines.Add("Keys went to a background window in $background of $keyRuns runs. Windows delays its frames (as it does for every window while the displays are off), so key times run high and compare only between builds.")
 }
 $report = $lines -join "`n"
 Write-Host ""
