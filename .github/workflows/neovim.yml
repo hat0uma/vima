@@ -18,6 +18,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release
       - name: Build Vima
         run: cargo build --locked --release -p gui-win32
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -119,6 +121,55 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
+
+  # A report for the reviewer; a slowdown never fails the pull request.
+  perf:
+    if: github.event_name == 'pull_request'
+    needs: [build, test]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release
+          save-if: false
+      - name: Build the base branch
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release -p gui-win32
+          Move-Item target/release/vima.exe "$env:RUNNER_TEMP/vima-base.exe"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: vima-binary
+          path: target/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tested-neovim
+          path: target/nvim-ci
+      - name: Compare startup and key latency with the base branch
+        run: |
+          ./tools/bench_compare.ps1 -Base "$env:RUNNER_TEMP/vima-base.exe" -Head target/release/vima.exe `
+            -Nvim (Resolve-Path target/nvim-ci/dist/bin/nvim.exe).Path -Markdown "$env:RUNNER_TEMP/perf.md"
+          Get-Content "$env:RUNNER_TEMP/perf.md" | Add-Content $env:GITHUB_STEP_SUMMARY
+      # Pull requests from forks get a read-only token; the job summary still has the report.
+      - name: Post the report on the pull request
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr comment $env:PR --body-file "$env:RUNNER_TEMP/perf.md" --edit-last --create-if-none
 
   windows:
     needs: [build, test]

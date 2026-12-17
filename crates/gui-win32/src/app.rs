@@ -23,6 +23,7 @@ use crate::{
 use gui_core::{
     browser::{BrowserHintBadge, BrowserHostAction},
     config::{CliArgs, Config, GpuPreference, StartupConfig, default_cache_dir},
+    grid::GridCursor,
     input::{HitTarget, ImeDirective, SurfaceLayer, hit_test},
     session::{
         BannerAction, CoreToUiEvent as Core, InitialAttachHint, RenderSnapshot, SessionHandle,
@@ -263,6 +264,8 @@ struct SessionState {
     first_drawn_at: Option<Instant>,
     idle_settled: bool,
     idle_presents: u64,
+    /// `--bench-keys` with `--bench-auto-exit-ms`.
+    key_probe: Option<KeyProbe>,
     /// The browser that received a button press keeps the drag until release.
     browser_capture: Option<BrowserId>,
     /// Last observed focused browser id, so focus transitions mark the overlay dirty.
@@ -277,6 +280,19 @@ struct SessionState {
     /// A `--wait` client waiting for this session to end.
     reply: Option<SyncSender<DaemonResponse>>,
 }
+
+/// `--bench-keys`: press `j` at the first frame and again once Neovim is
+/// idle, timing each press until a frame shows the cursor moved.
+#[derive(Default)]
+struct KeyProbe {
+    presses: u8,
+    /// The press being timed, where the cursor was then and whether the
+    /// window was in the foreground (Windows delays background frames).
+    pending: Option<(Instant, Option<GridCursor>, bool)>,
+}
+
+/// When the idle press goes out, after the first frame.
+const IDLE_KEY_DELAY: Duration = Duration::from_millis(1000);
 
 fn dimensions(size: SizeU, cell: CellMetrics) -> (u32, u32) {
     (
@@ -322,6 +338,8 @@ impl SessionState {
         window::set_default_target(hwnd, Some((WindowId::MAIN, 1, 1)));
         // Inert until the first browser request: no WebView2 work at startup.
         let sink = session.clone();
+        let key_probe =
+            (startup.bench_keys && startup.bench_auto_exit_ms.is_some()).then(KeyProbe::default);
         let mut state = Self {
             session,
             origin,
@@ -343,6 +361,7 @@ impl SessionState {
             first_drawn_at: None,
             idle_settled: false,
             idle_presents: 0,
+            key_probe,
             browser_capture: None,
             last_focused_browser: None,
             browser_hints: HashMap::new(),
@@ -807,6 +826,7 @@ impl SessionState {
                 print_timings(&self.session.startup_timings().to_json_line());
             }
         }
+        self.probe_keys(presented);
         // A frame still waiting for its swap chain is startup output, not an
         // idle present (the Resident Host draws before Neovim settles).
         let pending = self.windows.values().any(|w| w.dirty.any() && !w.minimized);
@@ -821,6 +841,45 @@ impl SessionState {
             self.idle_settled = true;
         }
         Ok(())
+    }
+
+    fn probe_keys(&mut self, presented: bool) {
+        let idle_due = self.idle_key_due().is_some_and(|left| left.is_zero());
+        let Some(probe) = &mut self.key_probe else {
+            return;
+        };
+        let cursor = self.snapshot.cursor;
+        if let Some((sent, before, foreground)) = probe.pending {
+            if presented && cursor != before {
+                self.session
+                    .record_key_shown(probe.presses == 2, sent, foreground);
+                probe.pending = None;
+            }
+            return;
+        }
+        let due = match probe.presses {
+            0 => self.first_drawn,
+            1 => idle_due,
+            _ => false,
+        };
+        if due {
+            let hwnd = self.windows[&WindowId::MAIN].hwnd;
+            // Through the window's message queue, like a typed key.
+            let foreground = unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CHAR, WPARAM('j' as usize), LPARAM(1));
+                GetForegroundWindow() == hwnd
+            };
+            probe.presses += 1;
+            probe.pending = Some((Instant::now(), cursor, foreground));
+        }
+    }
+
+    /// Time left until the idle key press, once it is the next one.
+    fn idle_key_due(&self) -> Option<Duration> {
+        let probe = self.key_probe.as_ref()?;
+        let drawn = self.first_drawn_at?;
+        (probe.presses == 1 && probe.pending.is_none())
+            .then(|| IDLE_KEY_DELAY.saturating_sub(drawn.elapsed()))
     }
 
     fn mouse(&mut self, id: WindowId, mut mouse: MouseEvent) {
@@ -1120,12 +1179,12 @@ impl SessionState {
         Ok(())
     }
     fn remaining(&self) -> u32 {
-        self.startup.bench_auto_exit_ms.map_or(INFINITE, |ms| {
-            Duration::from_millis(ms)
-                .saturating_sub(self.origin.elapsed())
-                .as_millis()
-                .min(u128::from(INFINITE - 1)) as u32
-        })
+        let wake = |left: Duration| left.as_millis().min(u128::from(INFINITE - 1)) as u32;
+        let exit = self.startup.bench_auto_exit_ms.map_or(INFINITE, |ms| {
+            wake(Duration::from_millis(ms).saturating_sub(self.origin.elapsed()))
+        });
+        self.idle_key_due()
+            .map_or(exit, |left| exit.min(wake(left)))
     }
     fn waiting(&self) -> impl Iterator<Item = HANDLE> + '_ {
         self.windows
@@ -1148,13 +1207,15 @@ impl SessionState {
             mut browser,
             startup,
             idle_presents,
+            key_probe,
             exit_reason,
             error,
             print_timings: print,
             reply,
             ..
         } = self;
-        if startup.bench_auto_exit_ms.is_some() {
+        // Key presses draw frames, so idle frames are only counted without them.
+        if startup.bench_auto_exit_ms.is_some() && key_probe.is_none() {
             session.record_idle_presents(idle_presents);
         }
         let timings = (startup.bench_auto_exit_ms.is_some() || startup.log_startup_timings)

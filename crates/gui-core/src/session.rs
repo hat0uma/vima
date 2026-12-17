@@ -80,6 +80,13 @@ pub struct StartupTimings {
     /// `--gpu auto` (normal mode): the hardware device replaced the WARP
     /// bootstrap device and every window shows a hardware frame.
     pub hw_gpu_ready_ms: Option<f64>,
+    /// `--bench-keys`: `j` pressed at the first frame shows its cursor move.
+    pub first_key_shown_ms: Option<f64>,
+    /// `--bench-keys`: from pressing `j` once Neovim is idle until a frame
+    /// shows the cursor move (a duration, not from process start).
+    pub idle_key_latency_ms: Option<f64>,
+    /// `--bench-keys`: every timed press went to the foreground window.
+    pub keys_foreground: Option<bool>,
 }
 
 impl StartupTimings {
@@ -95,6 +102,9 @@ impl StartupTimings {
             idle_presents: None,
             launcher_ipc_ms: None,
             hw_gpu_ready_ms: None,
+            first_key_shown_ms: None,
+            idle_key_latency_ms: None,
+            keys_foreground: None,
         }
     }
 
@@ -106,20 +116,23 @@ impl StartupTimings {
     /// parses (`hwnd_shown_ms`, `attach_sent_ms`, `first_flush_ms`,
     /// `idle_presents`) plus `gpu_ready_ms`, `nvim_spawned_ms`,
     /// `first_present_ms` and, only when recorded, `launcher_ipc_ms`
-    /// (`--use-daemon` launches) and `hw_gpu_ready_ms` (WARP -> hardware
-    /// promotion).
+    /// (`--use-daemon` launches), `hw_gpu_ready_ms` (WARP -> hardware
+    /// promotion), `first_key_shown_ms`, `idle_key_latency_ms` and
+    /// `keys_foreground` (`--bench-keys`).
     pub fn to_json_line(&self) -> String {
         let ms = |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |v| format!("{v:.3}"));
-        let launcher = self
-            .launcher_ipc_ms
-            .map(|v| format!(",\"launcher_ipc_ms\":{v:.3}"))
-            .unwrap_or_default();
-        let hw_gpu = self
-            .hw_gpu_ready_ms
-            .map(|v| format!(",\"hw_gpu_ready_ms\":{v:.3}"))
-            .unwrap_or_default();
+        let optional =
+            |key: &str, v: Option<f64>| v.map(|v| format!(",\"{key}\":{v:.3}")).unwrap_or_default();
+        let launcher = optional("launcher_ipc_ms", self.launcher_ipc_ms);
+        let hw_gpu = optional("hw_gpu_ready_ms", self.hw_gpu_ready_ms);
+        let keys = optional("first_key_shown_ms", self.first_key_shown_ms)
+            + &optional("idle_key_latency_ms", self.idle_key_latency_ms)
+            + &self
+                .keys_foreground
+                .map(|v| format!(",\"keys_foreground\":{v}"))
+                .unwrap_or_default();
         format!(
-            "{{\"hwnd_shown_ms\":{},\"attach_sent_ms\":{},\"first_flush_ms\":{},\"idle_presents\":{},\"gpu_ready_ms\":{},\"nvim_spawned_ms\":{},\"first_present_ms\":{}{launcher}{hw_gpu}}}",
+            "{{\"hwnd_shown_ms\":{},\"attach_sent_ms\":{},\"first_flush_ms\":{},\"idle_presents\":{},\"gpu_ready_ms\":{},\"nvim_spawned_ms\":{},\"first_present_ms\":{}{launcher}{hw_gpu}{keys}}}",
             ms(self.hwnd_shown_ms),
             ms(self.attach_sent_ms),
             ms(self.first_flush_ms),
@@ -699,6 +712,17 @@ impl SessionHandle {
         let mut t = self.shared.timings.lock().unwrap();
         let ms = ms_since(t.process_start);
         t.first_present_ms.get_or_insert(ms);
+    }
+
+    /// `--bench-keys`: a frame shows the key pressed at `pressed`.
+    pub fn record_key_shown(&self, idle: bool, pressed: Instant, foreground: bool) {
+        let mut t = self.shared.timings.lock().unwrap();
+        t.keys_foreground = Some(t.keys_foreground.unwrap_or(true) && foreground);
+        if idle {
+            t.idle_key_latency_ms = Some(ms_since(pressed));
+        } else {
+            t.first_key_shown_ms = Some(ms_since(t.process_start));
+        }
     }
 
     /// Client-to-Resident-Host handoff time for `--use-daemon` launches.
@@ -2560,6 +2584,12 @@ mod tests {
             t.to_json_line()
                 .ends_with(",\"first_present_ms\":81.500,\"hw_gpu_ready_ms\":250.500}")
         );
+        t.first_key_shown_ms = Some(130.0);
+        t.idle_key_latency_ms = Some(4.5);
+        t.keys_foreground = Some(false);
+        assert!(t.to_json_line().ends_with(
+            ",\"hw_gpu_ready_ms\":250.500,\"first_key_shown_ms\":130.000,\"idle_key_latency_ms\":4.500,\"keys_foreground\":false}"
+        ));
     }
 
     /// A session started with an [`InitialAttachHint`] attaches before the

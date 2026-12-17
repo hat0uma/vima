@@ -399,6 +399,9 @@ pub struct StartupConfig {
     pub log_startup_timings: bool,
     pub delay_gpu_init_ms: u64,
     pub bench_auto_exit_ms: Option<u64>,
+    /// With `bench_auto_exit_ms`: press `j` at the first frame and once more
+    /// when idle, and report how long each took to show.
+    pub bench_keys: bool,
     pub runtime_lua_dir: Option<PathBuf>,
     pub gpu: GpuPreference,
     /// Reuse the local editor window for file-only launches.
@@ -419,6 +422,7 @@ impl Default for StartupConfig {
             log_startup_timings: false,
             delay_gpu_init_ms: 0,
             bench_auto_exit_ms: None,
+            bench_keys: false,
             runtime_lua_dir: None,
             gpu: GpuPreference::Auto,
             single_instance: false,
@@ -436,6 +440,7 @@ pub struct CliArgs {
     pub log_startup_timings: bool,
     pub delay_gpu_init_ms: Option<u64>,
     pub bench_auto_exit_ms: Option<u64>,
+    pub bench_keys: bool,
     pub runtime_lua_dir: Option<PathBuf>,
     pub nvim_args: Vec<OsString>,
     /// `--daemon`: run as the Resident Host.
@@ -510,6 +515,7 @@ impl CliArgs {
                     cli.set_connection(ConnectionTarget::Address(address))?;
                 }
                 Some("--log-startup-timings") => cli.log_startup_timings = true,
+                Some("--bench-keys") => cli.bench_keys = true,
                 Some(option @ ("--delay-gpu-init-ms" | "--bench-auto-exit-ms")) => {
                     let value = required_value(&mut args, option)?;
                     let delay = value
@@ -580,6 +586,7 @@ impl CliArgs {
         if let Some(delay) = self.bench_auto_exit_ms {
             config.startup.bench_auto_exit_ms = Some(delay);
         }
+        config.startup.bench_keys |= self.bench_keys;
         if let Some(dir) = &self.runtime_lua_dir {
             config.startup.runtime_lua_dir = Some(dir.clone());
         }
@@ -952,6 +959,8 @@ mod tests {
         let args = cli(&["--bench-auto-exit-ms", "1500", "--clean"]).unwrap();
         assert_eq!(args.nvim_args, ["--clean"]);
         assert_eq!(args.bench_auto_exit_ms, Some(1500));
+        assert!(!args.bench_keys);
+        assert!(cli(&["--bench-keys"]).unwrap().bench_keys);
         assert!(cli(&["--bench-auto-exit-ms", "-1"]).is_err());
         assert!(cli(&["--bench-auto-exit-ms"]).is_err());
     }

@@ -67,6 +67,11 @@ nvim -l tools/gen_ambiguous_widths.lua EastAsianWidth.txt crates/gui-core/src/ce
 
 # 起動時間ベンチマーク (30 回計測)
 pwsh -File tools/bench_startup.ps1 -Clean -Runs 30
+
+# 最初の描画と、起動直後・待機中のキー入力が画面に出るまで（自分の設定で計測。前面のターミナルから実行）
+pwsh -File tools/bench_compare.ps1 -Head target/release/vima.exe -Scenario config
+# 2 つのビルドを交互に起動して比較（PR では CI が base ブランチとの比較をコメントする。遅くなっても失敗にはしない）
+pwsh -File tools/bench_compare.ps1 -Base path\to\old\vima.exe -Head target/release/vima.exe
 ```
 
 ### Windows x64 版の配布とリリース
@@ -155,6 +160,7 @@ vima.exe --config path\to\config.toml README.md
 - `--log-startup-timings`: 起動タイミング計測 JSON を出力（`first_present_ms`、`--use-daemon` 時は `launcher_ipc_ms`、WARP からハードウェアへ移行した場合は `hw_gpu_ready_ms` 等を含む）
 - `--delay-gpu-init-ms <ms>`: GPU 初期化遅延をテスト（既定 `0`）
 - `--bench-auto-exit-ms <ms>`: ベンチマーク用の自動終了時間（ms）を指定
+- `--bench-keys`: `--bench-auto-exit-ms` と併用し、最初の描画時と、その 1 秒後に `j` を押して、カーソル移動が画面に出るまでを計測 JSON に追加（`first_key_shown_ms` は起動から、`idle_key_latency_ms` は押してから。`keys_foreground` はウィンドウが前面だったか）
 - `--single-instance` で起動すると、以後同じオプションで起動したときに既存のローカルウィンドウを復元して前面に表示します。例えば `vima.exe --single-instance a.txt` に続けて `vima.exe --single-instance b.txt c.txt` を実行すると、同じ Neovim で `b.txt` を表示し、`c.txt` もバッファ一覧に追加します。引数なしなら前面表示のみです。
 - 毎回使う場合は `[startup]` に `single_instance = true` を設定します。`--new-window` でその回だけ別ウィンドウを開けます。相対パスは呼び出し元で解決し、既存セッションの作業ディレクトリは維持します。
 - `--use-daemon`、`--wait`、リモート接続、起動計測、Neovim の起動オプション（`-` や `+` で始まる引数）を指定した場合は再利用しません。`--daemon-pipe` で再利用先を分けられます。
