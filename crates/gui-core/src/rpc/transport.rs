@@ -197,38 +197,41 @@ impl Drop for ChildGuard {
     }
 }
 
-/// `boost`: start in `ABOVE_NORMAL_PRIORITY_CLASS` with EcoQoS disabled
-/// until [`ChildGuard::restore_normal_priority`]. Only for a local
-/// `nvim --embed`; `wsl.exe` and `ssh` merely relay a remote Neovim.
-fn spawn(mut command: Command, info: TransportInfo, boost: bool) -> io::Result<RpcStream> {
+/// `local_nvim`: a local `nvim --embed`, not `wsl.exe` or `ssh` merely
+/// relaying a remote Neovim. It starts in `ABOVE_NORMAL_PRIORITY_CLASS` with
+/// EcoQoS disabled until [`ChildGuard::restore_normal_priority`], and on
+/// Windows talks over overlapped pipes (see [`overlapped_pipe`]).
+fn spawn(mut command: Command, info: TransportInfo, local_nvim: bool) -> io::Result<RpcStream> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let priority = if boost {
+        let priority = if local_nvim {
             priority::ABOVE_NORMAL_PRIORITY_CLASS
         } else {
             0
         };
         command.creation_flags(CREATE_NO_WINDOW | priority);
     }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let rpc_pipes = rpc_pipes(&mut command, local_nvim)?;
+    let mut child = command.stderr(Stdio::piped()).spawn()?;
+    // Close our copies of the child's pipe ends, so its exit reads as EOF.
+    drop(command);
     #[cfg(windows)]
-    if boost {
+    if local_nvim {
         use std::os::windows::io::AsRawHandle;
         if !priority::set_eco_qos_disabled(child.as_raw_handle(), true) {
             log::debug!("EcoQoS opt-out for Neovim: {}", io::Error::last_os_error());
         }
     }
-    let mut stream = RpcStream::new(
-        child.stdout.take().unwrap(),
-        child.stdin.take().unwrap(),
-        info,
-    );
+    let mut stream = match rpc_pipes {
+        Some((reader, writer)) => RpcStream::new(reader, writer, info),
+        None => RpcStream::new(
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+            info,
+        ),
+    };
     let stderr = child.stderr.take().unwrap();
     let drain = thread::spawn(move || {
         for bytes in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
@@ -237,10 +240,142 @@ fn spawn(mut command: Command, info: TransportInfo, boost: bool) -> io::Result<R
     });
     stream.child = Some(ChildGuard {
         child: Some(child),
-        boosted: AtomicBool::new(boost && cfg!(windows)),
+        boosted: AtomicBool::new(local_nvim && cfg!(windows)),
         _stderr: drain,
     });
     Ok(stream)
+}
+
+/// Give `command` its stdin/stdout. A local Neovim on Windows gets
+/// [`overlapped_pipe`]s and our `(reader, writer)` ends come back; otherwise
+/// the usual `Stdio::piped()`, taken from the `Child` after spawning.
+fn rpc_pipes(
+    command: &mut Command,
+    local_nvim: bool,
+) -> io::Result<Option<(std::fs::File, std::fs::File)>> {
+    #[cfg(windows)]
+    if local_nvim {
+        let (writer, child_stdin) = overlapped_pipe::pair(true)?;
+        let (reader, child_stdout) = overlapped_pipe::pair(false)?;
+        command.stdin(child_stdin).stdout(child_stdout);
+        return Ok(Some((reader, writer)));
+    }
+    #[cfg(not(windows))]
+    let _ = local_nvim;
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    Ok(None)
+}
+
+/// The stdin/stdout pipes of a local `nvim --embed`, overlapped on Neovim's
+/// side. On a synchronous pipe libuv keeps one write in flight and starts the
+/// next only from Neovim's event loop, which barely runs while startup Lua
+/// does: a reply split into many writes (`nvim_get_api_info`, ~32 KiB) then
+/// held every redraw queued behind it back until `VeryLazy` had finished.
+/// Overlapped pipes let libuv queue all writes at once. Our ends stay
+/// synchronous for the blocking reader and writer threads.
+#[cfg(windows)]
+mod overlapped_pipe {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001;
+    const PIPE_ACCESS_OUTBOUND: u32 = 0x0000_0002;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT are all zero.
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const BUFFER_SIZE: u32 = 64 * 1024;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            name: *const u16,
+            open_mode: u32,
+            pipe_mode: u32,
+            max_instances: u32,
+            out_buffer_size: u32,
+            in_buffer_size: u32,
+            default_timeout: u32,
+            security_attributes: *const c_void,
+        ) -> RawHandle;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share_mode: u32,
+            security_attributes: *const c_void,
+            creation_disposition: u32,
+            flags: u32,
+            template: RawHandle,
+        ) -> RawHandle;
+    }
+
+    fn invalid(handle: RawHandle) -> bool {
+        handle as isize == -1
+    }
+
+    /// `(our end, the child's end)`; the child reads if `child_reads`.
+    /// `Command` makes the child's end inheritable when it spawns.
+    pub fn pair(child_reads: bool) -> io::Result<(File, OwnedHandle)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let name = format!(
+            r"\\.\pipe\vima-nvim-{}-{}-{nonce:x}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        );
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let (ours, theirs) = if child_reads {
+            (PIPE_ACCESS_OUTBOUND, GENERIC_READ)
+        } else {
+            (PIPE_ACCESS_INBOUND, GENERIC_WRITE)
+        };
+        // SAFETY: `wide` is NUL-terminated and outlives the call; null
+        // security attributes give default, non-inheritable handles. The
+        // first-instance flag fails if another process already owns the name.
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                ours | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                BUFFER_SIZE,
+                BUFFER_SIZE,
+                0,
+                null(),
+            )
+        };
+        if invalid(server) {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid handle we own from here on.
+        let server = unsafe { File::from_raw_handle(server) };
+        // SAFETY: as above; the only instance accepts this one client.
+        let client = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                theirs,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        };
+        if invalid(client) {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a valid handle we own from here on.
+        Ok((server, unsafe { OwnedHandle::from_raw_handle(client) }))
+    }
 }
 
 fn pipe_name(addr: &str) -> Option<&str> {
@@ -450,8 +585,8 @@ pub fn connect(
     let (command, info) = launch_command(target, launch, runtime_lua_dir, cwd)?;
     let program = command.get_program().to_string_lossy().into_owned();
     // Only `ConnectionTarget::Local` is spawned with `is_local`.
-    let boost = info.is_local;
-    spawn(command, info, boost).map_err(|e| format!("launching {program}: {e}"))
+    let local_nvim = info.is_local;
+    spawn(command, info, local_nvim).map_err(|e| format!("launching {program}: {e}"))
 }
 
 /// Skip the extra Scoop process only for a plain executable redirect.
