@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/hat0uma/vima/compare/v0.4.0...v0.5.0) (2026-12-19)
+
+
+### Features
+
+* time key presses after startup and compare PR builds in CI ([c0857ac](https://github.com/hat0uma/vima/commit/c0857ac20f7c693f785576627d4a3e92ec6150d1))
+
+
+### Bug Fixes
+
+* give a local Neovim overlapped stdio pipes ([0248fb6](https://github.com/hat0uma/vima/commit/0248fb647673163ca00a20dfe0f74cac44af9b84))
+
 ## [0.4.0](https://github.com/hat0uma/vima/compare/v0.3.0...v0.4.0) (2026-12-16)
 
 
