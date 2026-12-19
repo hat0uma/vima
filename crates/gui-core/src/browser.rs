@@ -1360,11 +1360,8 @@ impl BrowserManager {
         surfaces
     }
 
-    /// `:restart` keeps open browsers and their pages. Embedded browsers lose
-    /// their Neovim anchor and become standalone windows. Every pre-restart
-    /// browser is unlinked: old Lua callbacks and permissions are revoked,
-    /// and the new connection cannot control it without explicit
-    /// re-association. Nothing here creates or touches an unused WebView2.
+    /// Once the old server is gone, close its embedded and hidden browsers.
+    /// Standalone windows survive without granting the new session control.
     pub fn on_restart(
         &mut self,
         new_generation: u64,
@@ -1378,19 +1375,20 @@ impl BrowserManager {
         let mut actions = Vec::new();
         for id in ids {
             let instance = self.instances.get_mut(&id).expect("listed");
-            if instance.lifecycle == BrowserLifecycle::Closed {
+            if matches!(
+                instance.lifecycle,
+                BrowserLifecycle::Closed | BrowserLifecycle::Closing
+            ) {
                 self.instances.remove(&id);
                 continue;
             }
-            instance.owner_generation = 0;
-            instance.pending_ops.clear();
-            if instance.mode != BrowserMode::Window {
-                instance.previous_mode = None;
-                instance.mode = BrowserMode::Window;
-                instance.bounds = None;
-                instance.window_id = WindowId::MAIN;
-                instance.anchor_resolved = false;
-                actions.push(BrowserHostAction::Detach { id });
+            if instance.mode == BrowserMode::Window {
+                instance.owner_generation = 0;
+                instance.pending_ops.clear();
+            } else {
+                // Forget the ID immediately so late host callbacks cannot reach Lua.
+                self.instances.remove(&id);
+                actions.push(BrowserHostAction::Close { id });
             }
         }
         actions
@@ -1968,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_detaches_embedded_browsers_and_revokes_old_permissions() {
+    fn restart_closes_embedded_browsers_and_revokes_old_permissions() {
         let mut m = manager();
         let pane = open(
             &mut m,
@@ -1988,7 +1986,9 @@ mod tests {
         ok(&mut m, "reload", pending, vec![]);
 
         let actions = m.on_restart(2, true);
-        assert_eq!(actions, [BrowserHostAction::Detach { id: pane }]);
+        assert_eq!(actions, [BrowserHostAction::Close { id: pane }]);
+        assert!(m.instance(pane).is_none());
+        assert_eq!(m.on_host_event(pane, BrowserEventKind::Closed), None);
         let inst = m.instance(window).unwrap();
         assert_eq!(
             inst.current_url, "https://example.org/page",
@@ -2027,6 +2027,34 @@ mod tests {
         let (res, _) = m.handle_lua_command(3, "open", None, &Value::Nil);
         assert_eq!(res["ok"], Value::from(false));
         assert!(m.reassociate(window, 3).is_err());
+    }
+
+    #[test]
+    fn restart_closes_hidden_and_initializing_browsers_once_and_keeps_detached_windows() {
+        let mut m = manager();
+        let pane = || vec![("mode", "pane".into()), ("winid", 1001.into())];
+        let hidden = open(&mut m, pane());
+        m.on_host_ready(hidden);
+        ok(&mut m, "hide", hidden, vec![]);
+        let pending = open(&mut m, pane());
+        let detached = open(&mut m, pane());
+        m.on_host_ready(detached);
+        ok(&mut m, "detach", detached, vec![]);
+        let closing = open(&mut m, pane());
+        m.on_host_ready(closing);
+        ok(&mut m, "close", closing, vec![]);
+
+        assert_eq!(
+            m.on_restart(2, true),
+            [
+                BrowserHostAction::Close { id: hidden },
+                BrowserHostAction::Close { id: pending },
+            ]
+        );
+        assert_eq!(m.on_host_ready(pending), Default::default());
+        assert!(m.instance(pending).is_none());
+        assert_eq!(m.instance(detached).unwrap().owner_generation, 0);
+        assert!(m.on_restart(3, true).is_empty());
     }
 
     #[test]
