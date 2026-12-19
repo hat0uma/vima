@@ -44,6 +44,7 @@ jobs:
       needs.release-please.result != 'failure' &&
       needs.release-please.result != 'cancelled' && (
         github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--')) ||
         needs.release-please.outputs.created == 'true'
       )
     runs-on: windows-2022
@@ -156,7 +157,6 @@ jobs:
           cargo test --locked --workspace --lib --bins --test grid_live_integration
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: github.event_name != 'pull_request'
         with:
           name: tested-neovim
           compression-level: 1
