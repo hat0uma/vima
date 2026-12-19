@@ -144,9 +144,11 @@ impl Frame<'_> {
 
 pub struct Renderer {
     pub fonts: DirectWriteShaper,
+    factory: ID2D1Factory1,
     dc: ID2D1DeviceContext,
     brushes: HashMap<u32, ID2D1SolidColorBrush>,
     dotted: ID2D1StrokeStyle,
+    curl: ID2D1StrokeStyle,
 }
 
 fn dotted_stroke(ctx: &GraphicsContext) -> Result<ID2D1StrokeStyle> {
@@ -163,13 +165,65 @@ fn dotted_stroke(ctx: &GraphicsContext) -> Result<ID2D1StrokeStyle> {
     }
 }
 
+fn curl_stroke(ctx: &GraphicsContext) -> Result<ID2D1StrokeStyle> {
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        miterLimit: 10.,
+        ..Default::default()
+    };
+    unsafe {
+        ctx.factory
+            .cast::<ID2D1Factory>()?
+            .CreateStrokeStyle(&props, None)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UndercurlMetrics {
+    period: f32,
+    amplitude: f32,
+    center_y: f32,
+    thickness: f32,
+}
+
+fn undercurl_metrics(cell: CellMetrics) -> UndercurlMetrics {
+    let scale = cell.dpi.scale_factor();
+    let descender = (cell.line_height - cell.baseline).max(0.);
+    let thickness = cell
+        .underline_thickness
+        .clamp(1., (descender * 0.35).max(1.));
+    let period = cell.cell_width.max(4.);
+    // One full wave per cell keeps phase continuous across adjacent spans.
+    // Size the wave to fill the descender without crossing the cell bottom,
+    // while keeping a clearly visible amplitude on fonts with tight descenders.
+    let target = period * 0.2;
+    let available = (descender - thickness) * 0.5;
+    let min_amp = 1.5 * scale;
+    let max_amp = ((cell.line_height - thickness) * 0.25).max(1.);
+    let amplitude = target.min(available.max(min_amp)).clamp(1., max_amp);
+    let half_extent = amplitude + thickness * 0.5;
+    let max_center = (cell.line_height - half_extent).max(half_extent);
+    let min_center = (cell.baseline + half_extent).min(max_center);
+    let center_y = cell.underline_position.clamp(min_center, max_center);
+    UndercurlMetrics {
+        period,
+        amplitude,
+        center_y,
+        thickness,
+    }
+}
+
 impl Renderer {
     pub fn new(ctx: &GraphicsContext, fonts: DirectWriteShaper) -> Result<Self> {
         Ok(Self {
             fonts,
+            factory: ctx.factory.clone(),
             dc: ctx.dc.clone(),
             brushes: HashMap::new(),
             dotted: dotted_stroke(ctx)?,
+            curl: curl_stroke(ctx)?,
         })
     }
     /// Draw with another device's context from now on. Brushes and the
@@ -177,9 +231,12 @@ impl Renderer {
     /// shaping caches are device-independent and stay.
     pub fn rebind(&mut self, ctx: &GraphicsContext) -> Result<()> {
         let dotted = dotted_stroke(ctx)?;
+        let curl = curl_stroke(ctx)?;
         self.brushes.clear();
+        self.factory = ctx.factory.clone();
         self.dc = ctx.dc.clone();
         self.dotted = dotted;
+        self.curl = curl;
         Ok(())
     }
     fn brush<'a>(
@@ -273,6 +330,61 @@ impl Renderer {
         })
     }
 
+    fn undercurl(&mut self, r: RectF, cell: CellMetrics, color: Color) -> Result<()> {
+        if r.width <= 0. {
+            return Ok(());
+        }
+        let m = undercurl_metrics(cell);
+        let half = m.period * 0.5;
+        let quarter = half * 0.5;
+        let cy = r.y + m.center_y;
+        let geometry = unsafe { self.factory.CreatePathGeometry()? };
+        let sink = unsafe { geometry.Open()? };
+        unsafe {
+            sink.BeginFigure(point(r.x, cy), D2D1_FIGURE_BEGIN_HOLLOW);
+        }
+        let mut x = r.x;
+        let mut up = true;
+        while x < r.right() - 1e-3 {
+            let sign = if up { -1. } else { 1. };
+            let p0 = point(x, cy);
+            let p1 = point(x + quarter, cy + sign * 2. * m.amplitude);
+            let next = x + half;
+            let p2 = point(next, cy);
+            let seg = if next <= r.right() + 1e-3 {
+                D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: p1,
+                    point2: point(next.min(r.right()), cy),
+                }
+            } else {
+                let t = ((r.right() - x) / half).clamp(0., 1.);
+                let lerp =
+                    |a: Vector2, b: Vector2| point(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
+                let q0 = lerp(p0, p1);
+                let q1 = lerp(p1, p2);
+                D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: q0,
+                    point2: lerp(q0, q1),
+                }
+            };
+            unsafe {
+                sink.AddQuadraticBezier(&seg);
+            }
+            x = next;
+            up = !up;
+        }
+        unsafe {
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+        }
+        let brush = Self::brush(&self.dc, &mut self.brushes, color)?;
+        unsafe {
+            self.dc
+                .DrawGeometry(&geometry, brush, m.thickness, Some(&self.curl));
+        }
+        Ok(())
+    }
+
     fn decorations(&mut self, r: RectF, cell: CellMetrics, c: ResolvedColors) -> Result<()> {
         let y = (r.y + cell.underline_position).min(r.bottom() - 1.);
         if c.underline || c.underdouble || c.underdotted || c.underdashed {
@@ -283,21 +395,6 @@ impl Renderer {
             )?;
             if c.underdouble {
                 self.line(rect(r.x, y - 2., r.width, 1.), c.sp, false)?;
-            }
-        }
-        if c.undercurl {
-            let b = Self::brush(&self.dc, &mut self.brushes, c.sp)?;
-            let mut x = r.x;
-            let mut up = true;
-            while x < r.right() {
-                let end = (x + 2.).min(r.right());
-                let offset = if up { 1. } else { -1. };
-                unsafe {
-                    self.dc
-                        .DrawLine(point(x, y - offset), point(end, y + offset), b, 1., None);
-                }
-                x = end;
-                up = !up;
             }
         }
         if c.strikethrough {
@@ -370,6 +467,25 @@ impl Renderer {
                         )?;
                     }
                     this.decorations(r, cell, colors)?;
+                }
+                let mut start = 0;
+                while start < cells.len() {
+                    let colors = snap.hl_table.resolve(cells[start].hl_id);
+                    if !colors.undercurl {
+                        start += 1;
+                        continue;
+                    }
+                    let sp = colors.sp;
+                    let mut end = start + 1;
+                    while end < cells.len() {
+                        let next = snap.hl_table.resolve(cells[end].hl_id);
+                        if !next.undercurl || next.sp != sp {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    this.undercurl(span(start, end), cell, sp)?;
+                    start = end;
                 }
                 if let Some(cursor) = snap
                     .cursor
@@ -823,5 +939,176 @@ impl Renderer {
             self.banner(f.view, banner, info)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dcomp::create_d3d11_device;
+    use gui_core::config::{FontConfig, GpuPreference};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    #[test]
+    fn undercurl_metrics_scale_with_dpi_and_stay_in_cell() {
+        let mut fonts = DirectWriteShaper::new(FontConfig::default()).unwrap();
+        let mut prev_amp = 0.0_f32;
+        let mut prev_period = 0.0_f32;
+        for dpi in [96, 120, 144, 192] {
+            let cell = fonts.primary_cell_metrics(FontRole::Editor, DpiScale::from_dpi(dpi));
+            let m = undercurl_metrics(cell);
+            let scale = cell.dpi.scale_factor();
+            assert_eq!(m.period, cell.cell_width);
+            assert!(
+                m.amplitude >= 1.5 * scale - 1e-3,
+                "dpi={dpi} amp={} scale={scale} cell={cell:?}",
+                m.amplitude
+            );
+            assert!(
+                m.amplitude > prev_amp && m.period > prev_period,
+                "dpi={dpi} metrics should grow with DPI: {m:?}"
+            );
+            assert!(
+                m.center_y + m.amplitude + m.thickness * 0.5 <= cell.line_height + 1e-3,
+                "dpi={dpi} spills below cell: {m:?} cell={cell:?}"
+            );
+            assert!(
+                m.center_y - m.amplitude - m.thickness * 0.5 >= 0.,
+                "dpi={dpi} spills above cell: {m:?} cell={cell:?}"
+            );
+            prev_amp = m.amplitude;
+            prev_period = m.period;
+        }
+
+        // Tight descender keeps a visible wave without spilling past the cell bottom.
+        let tight = CellMetrics {
+            cell_width: 9.,
+            line_height: 18.,
+            baseline: 16.,
+            underline_position: 17.,
+            underline_thickness: 1.,
+            dpi: DpiScale::DEFAULT,
+        };
+        let tm = undercurl_metrics(tight);
+        assert!(tm.amplitude >= 1.5 - 1e-3, "{tm:?}");
+        assert!(tm.center_y + tm.amplitude + tm.thickness * 0.5 <= tight.line_height + 1e-3);
+
+        // Generous descender caps wave steepness and stays below the baseline.
+        let generous = CellMetrics {
+            cell_width: 9.,
+            line_height: 28.,
+            baseline: 15.,
+            underline_position: 17.,
+            underline_thickness: 1.,
+            dpi: DpiScale::DEFAULT,
+        };
+        let gm = undercurl_metrics(generous);
+        assert!(gm.amplitude <= gm.period * 0.2 + 1e-3, "{gm:?}");
+        assert!(gm.center_y - gm.amplitude - gm.thickness * 0.5 >= generous.baseline - 1e-3);
+    }
+
+    #[test]
+    fn undercurl_renders_distinct_crests_and_troughs() {
+        let ctx =
+            GraphicsContext::from_d3d11(create_d3d11_device(GpuPreference::Warp).unwrap()).unwrap();
+        let fonts = DirectWriteShaper::new(FontConfig::default()).unwrap();
+        let mut renderer = Renderer::new(&ctx, fonts).unwrap();
+        let red = Color::from_rgb_u32(0xff0000);
+
+        for dpi in [96, 144, 192] {
+            let cell = renderer
+                .fonts
+                .primary_cell_metrics(FontRole::Editor, DpiScale::from_dpi(dpi));
+            let m = undercurl_metrics(cell);
+            let cols = 4usize;
+            let width = (cell.cell_width * cols as f32).ceil() as u32;
+            let height = cell.line_height.ceil() as u32;
+            let pixel_format = D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            };
+            let target_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: pixel_format,
+                dpiX: 96.,
+                dpiY: 96.,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let read_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: pixel_format,
+                dpiX: 96.,
+                dpiY: 96.,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let size = D2D_SIZE_U { width, height };
+            let target = unsafe { ctx.dc.CreateBitmap(size, None, 0, &target_props).unwrap() };
+            let staging = unsafe { ctx.dc.CreateBitmap(size, None, 0, &read_props).unwrap() };
+            unsafe {
+                ctx.dc.SetTarget(&target);
+                ctx.dc.BeginDraw();
+                ctx.dc.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.,
+                    g: 0.,
+                    b: 0.,
+                    a: 1.,
+                }));
+            }
+            renderer
+                .undercurl(rect(0., 0., width as f32, cell.line_height), cell, red)
+                .unwrap();
+            unsafe {
+                ctx.dc.EndDraw(None, None).unwrap();
+                ctx.dc.SetTarget(None);
+                staging.CopyFromBitmap(None, &target, None).unwrap();
+            }
+
+            let mapped = unsafe { staging.Map(D2D1_MAP_OPTIONS_READ).unwrap() };
+            let pixels = unsafe {
+                std::slice::from_raw_parts(mapped.bits, (mapped.pitch * height) as usize)
+            };
+            let red_at = |x: u32, y: u32| -> u8 {
+                // BGRA byte order: red is byte +2.
+                pixels[(y * mapped.pitch + x * 4 + 2) as usize]
+            };
+            let centroid_y = |x: u32| -> (f32, u8) {
+                let mut sum = 0.0_f32;
+                let mut weighted = 0.0_f32;
+                let mut max_r = 0u8;
+                for y in 0..height {
+                    let v = red_at(x, y);
+                    max_r = max_r.max(v);
+                    sum += f32::from(v);
+                    weighted += f32::from(v) * (y as f32 + 0.5);
+                }
+                (if sum > 0. { weighted / sum } else { 0. }, max_r)
+            };
+
+            // Measure crest and trough in the interior (2nd cycle, away from caps).
+            let crest_x = (m.period * 1.25).floor() as u32;
+            let trough_x = (m.period * 1.75).floor() as u32;
+            let (crest_y, crest_max) = centroid_y(crest_x);
+            let (trough_y, trough_max) = centroid_y(trough_x);
+            let crest_row = crest_y.floor().clamp(0., (height - 1) as f32) as u32;
+            let trough_row = trough_y.floor().clamp(0., (height - 1) as f32) as u32;
+            let under_crest = red_at(crest_x, trough_row);
+            let over_trough = red_at(trough_x, crest_row);
+            unsafe {
+                staging.Unmap().unwrap();
+            }
+
+            assert!(
+                crest_max > 128 && trough_max > 128,
+                "dpi={dpi} faint stroke"
+            );
+            assert!(
+                trough_y - crest_y >= m.amplitude * 1.6,
+                "dpi={dpi} wave too flat: crest_y={crest_y:.2} trough_y={trough_y:.2} m={m:?}"
+            );
+            assert!(
+                under_crest < 16 && over_trough < 16,
+                "dpi={dpi} wave interior filled in (looks like a line): under_crest={under_crest} over_trough={over_trough}"
+            );
+        }
     }
 }
