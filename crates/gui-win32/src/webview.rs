@@ -1804,9 +1804,16 @@ fn register(
                 let mut vk = 0;
                 a.VirtualKey(&mut vk)?;
                 let vk = VIRTUAL_KEY(vk as u16);
-                // Only host shortcuts (and focus escape from embedded WebView2) are taken.
                 let mods = input::modifiers();
-                if input::is_host_reserved_shortcut(vk, mods)
+                if input::is_browser_close(vk, mods) {
+                    // Target the current standalone window. WM_CLOSE ignores retired HWNDs.
+                    let mut hwnd = HWND::default();
+                    w(&mut |s| hwnd = s.standalone.get());
+                    if !hwnd.is_invalid() {
+                        a.SetHandled(true)?;
+                        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+                    }
+                } else if input::is_host_reserved_shortcut(vk, mods)
                     || input::is_browser_focus_escape(vk, mods)
                 {
                     a.SetHandled(true)?;
@@ -2101,6 +2108,14 @@ unsafe extern "system" fn standalone_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
                 if owned {
                     shared.note(Note::CloseRequested(shared.id));
                 }
+                LRESULT(0)
+            }
+            // The host has keyboard focus while the controller is starting.
+            WM_KEYDOWN
+                if owned
+                    && input::is_browser_close(VIRTUAL_KEY(w.0 as u16), input::modifiers()) =>
+            {
+                shared.note(Note::CloseRequested(shared.id));
                 LRESULT(0)
             }
             WM_SIZE => {

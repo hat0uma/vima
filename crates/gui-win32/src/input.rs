@@ -23,6 +23,10 @@ pub fn is_host_reserved_shortcut(vk: VIRTUAL_KEY, mods: Modifiers) -> bool {
     (vk == VK_F4 && mods.alt) || (vk == VK_D && mods.ctrl && mods.shift && !mods.alt && !mods.meta)
 }
 
+pub fn is_browser_close(vk: VIRTUAL_KEY, mods: Modifiers) -> bool {
+    vk == VK_W && mods.ctrl && !mods.alt && !mods.shift && !mods.meta
+}
+
 /// Shortcuts intercepted only while an embedded WebView2 has focus to return
 /// keyboard and IME focus back to Neovim (`Ctrl+\` on US and JIS layouts).
 pub fn is_browser_focus_escape(vk: VIRTUAL_KEY, mods: Modifiers) -> bool {
@@ -175,6 +179,16 @@ mod tests {
     fn key_routing() {
         let none = Modifiers::default();
         let ctrl = Modifiers { ctrl: true, ..none };
+        assert!(is_browser_close(VK_W, ctrl));
+        assert!(!is_browser_close(VK_W, none));
+        assert!(!is_browser_close(
+            VK_W,
+            Modifiers {
+                shift: true,
+                ..ctrl
+            }
+        ));
+        assert!(!is_host_reserved_shortcut(VK_W, ctrl));
         assert_eq!(key_chord(VK_F24, none, false).as_deref(), Some("<F24>"));
         assert_eq!(key_chord(VK_LEFT, ctrl, false).as_deref(), Some("<C-Left>"));
         assert_eq!(key_chord(VK_A, ctrl, false).as_deref(), Some("<C-a>"));

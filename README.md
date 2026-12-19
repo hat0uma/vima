@@ -313,6 +313,8 @@ local listener_id = browser.on(id, "*", function(ev) end)
 
 ### ブラウザバッファのキーマップ設定例
 
+`:VimaBrowserDetach` で切り離したブラウザや、最初から独立ウィンドウで開いたブラウザは、フォーカス中に `Ctrl+W` で閉じられます。このキーは GUI 側で処理し、埋め込み中には適用しません。
+
 プロキシバッファ（`filetype = "vima-browser"`）には既定キーマップを設定していないため、必要に応じて `FileType` autocmd で定義します（`FileType` 発火時まで `require("vima.browser")` を遅延できるため、起動コストへの影響もありません）。ブラウザにフォーカス中から Neovim へ戻す操作はホスト予約の `Ctrl+\` を使います。
 
 ```lua
