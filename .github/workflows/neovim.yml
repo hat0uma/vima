@@ -171,8 +171,13 @@ jobs:
 
   # A report for the reviewer; a slowdown never fails the pull request.
   perf:
-    if: github.event_name == 'pull_request'
     needs: [build, test]
+    # release-please is skipped on PRs. Check the artifact producers explicitly.
+    if: >-
+      always() && !cancelled() &&
+      github.event_name == 'pull_request' &&
+      needs.build.result == 'success' &&
+      needs.test.result == 'success'
     runs-on: windows-2022
     timeout-minutes: 30
     continue-on-error: true
