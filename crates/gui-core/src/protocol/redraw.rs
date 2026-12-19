@@ -33,6 +33,13 @@ pub struct ModeInfo {
     pub mouse_shape: u64,
 }
 
+impl ModeInfo {
+    /// Neovim disables blinking if any of the three guicursor times is zero.
+    pub fn blinks(&self) -> bool {
+        self.blinkwait > 0 && self.blinkon > 0 && self.blinkoff > 0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PopupmenuItem {
     pub word: String,
@@ -138,6 +145,9 @@ pub enum RedrawEvent {
         sep_char: String,
         zindex: i64,
         compindex: i64,
+    },
+    WinExtmark {
+        namespace: u64,
     },
     WinViewport {
         grid: u64,
@@ -339,6 +349,9 @@ fn parse_event(name: &str, a: &Value) -> Option<RedrawEvent> {
             sep_char: a[3].as_str()?.into(),
             zindex: a[4].as_i64().unwrap_or(200),
             compindex: a[5].as_i64().unwrap_or_default(),
+        },
+        "win_extmark" if args.len() >= 6 => WinExtmark {
+            namespace: a[2].as_u64()?,
         },
         "win_viewport" => WinViewport {
             grid: grid()?,

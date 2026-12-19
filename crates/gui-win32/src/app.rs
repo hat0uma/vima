@@ -25,6 +25,7 @@ use gui_core::{
     config::{CliArgs, Config, GpuPreference, StartupConfig, default_cache_dir},
     grid::GridCursor,
     input::{HitTarget, ImeDirective, SurfaceLayer, hit_test},
+    protocol::ModeInfo,
     session::{
         BannerAction, CoreToUiEvent as Core, InitialAttachHint, RenderSnapshot, SessionHandle,
         StatusBanner, UiToCoreCommand as Command, process_start,
@@ -244,6 +245,49 @@ impl Gfx {
     }
 }
 
+#[derive(Default)]
+struct CursorBlink {
+    hidden: bool,
+    deadline: Option<Instant>,
+    reset: bool,
+}
+
+impl CursorBlink {
+    /// Returns true only when a new frame is needed for the blink transition.
+    fn update(&mut self, now: Instant, style: Option<&ModeInfo>) -> bool {
+        let previous = self.hidden;
+        let reset = std::mem::take(&mut self.reset);
+        if let Some(mode) = style.filter(|m| m.blinks()) {
+            if reset || self.deadline.is_none() {
+                self.hidden = false;
+                self.deadline = Some(now + Duration::from_millis(mode.blinkwait.into()));
+            } else if self.deadline.is_some_and(|due| due <= now) {
+                self.hidden = !self.hidden;
+                let ms = if self.hidden {
+                    mode.blinkoff
+                } else {
+                    mode.blinkon
+                };
+                self.deadline = Some(now + Duration::from_millis(ms.into()));
+            }
+        } else {
+            self.hidden = false;
+            self.deadline = None;
+        }
+        previous != self.hidden
+    }
+
+    fn remaining(&self) -> u32 {
+        self.deadline.map_or(INFINITE, |due| {
+            // Round up so the message loop does not spin before a transition.
+            due.saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(INFINITE - 1)) as u32
+        })
+    }
+}
+
 /// One Neovim session's windows and drawing state.
 struct SessionState {
     session: Arc<SessionHandle>,
@@ -270,6 +314,7 @@ struct SessionState {
     browser_capture: Option<BrowserId>,
     /// Last observed focused browser id, so focus transitions mark the overlay dirty.
     last_focused_browser: Option<BrowserId>,
+    blink: CursorBlink,
     /// Active link-hint badges rendered on the overlay layer per browser.
     browser_hints: HashMap<BrowserId, Vec<BrowserHintBadge>>,
     quit: bool,
@@ -364,6 +409,7 @@ impl SessionState {
             key_probe,
             browser_capture: None,
             last_focused_browser: None,
+            blink: CursorBlink::default(),
             browser_hints: HashMap::new(),
             quit: false,
             exit_reason: None,
@@ -466,6 +512,7 @@ impl SessionState {
             .primary_cell_metrics(FontRole::Editor, win.dpi);
         let frame = Frame {
             snapshot: &self.snapshot,
+            cursors_visible: !self.blink.hidden,
             view: View::new(id, size, cell, self.snapshot.cell_metrics),
             preedit: &win.ime.last_preedit,
             banner: self.banner.as_ref().filter(|_| id == WindowId::MAIN),
@@ -628,6 +675,11 @@ impl SessionState {
                         || changed(&self.snapshot, &snapshot, id, true)
                         || (win.ime.in_composition && win.dirty.base);
                 }
+                self.blink.reset |= self.snapshot.cursor != snapshot.cursor
+                    || self.snapshot.mode_idx != snapshot.mode_idx
+                    || self.snapshot.cursor_style() != snapshot.cursor_style()
+                    || self.snapshot.generation != snapshot.generation
+                    || !Arc::ptr_eq(&self.snapshot.multicursors, &snapshot.multicursors);
                 self.snapshot = snapshot;
                 if font_changed {
                     // The core re-measured this flush; only a change in
@@ -793,6 +845,7 @@ impl SessionState {
                 .primary_cell_metrics(FontRole::Editor, win.dpi);
             let frame = Frame {
                 snapshot: &self.snapshot,
+                cursors_visible: !self.blink.hidden,
                 view: View::new(id, surface.size(), cell, self.snapshot.cell_metrics),
                 preedit: &win.ime.last_preedit,
                 banner: self.banner.as_ref().filter(|_| id == WindowId::MAIN),
@@ -1093,6 +1146,7 @@ impl SessionState {
         let Some(id) = self.id(msg.hwnd) else {
             return false;
         };
+        self.blink.reset = true;
         let vk = VIRTUAL_KEY(msg.wParam.0 as u16);
         let mods = input::modifiers();
         if input::is_host_reserved_shortcut(vk, mods)
@@ -1157,6 +1211,36 @@ impl SessionState {
         }
     }
 
+    fn update_blink(&mut self) {
+        let snap = &self.snapshot;
+        let style = snap.cursor_style().filter(|_| snap.cursor.is_some());
+        // Avoid querying Win32 focus on every tick when blinking is disabled.
+        let style = style.filter(|m| {
+            if !m.blinks() {
+                return false;
+            }
+            let focus = unsafe { GetFocus() };
+            self.windows
+                .values()
+                .any(|win| win.hwnd == focus && !win.minimized && !win.ime.in_composition)
+                && self.browser.has_focus().is_none()
+        });
+        if self.blink.update(Instant::now(), style) {
+            for surface in &snap.surfaces {
+                if (snap.cursor.is_some_and(|c| c.grid == surface.grid_id)
+                    || snap.multicursor(surface.winid).is_some())
+                    && let Some(win) = self.windows.get_mut(&surface.window_id)
+                {
+                    if surface.layer == SurfaceLayer::Float {
+                        win.dirty.overlay = true;
+                    } else {
+                        win.dirty.base = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Everything after core events and window input in a tick.
     fn tick_after_input(&mut self) -> Result<()> {
         self.browser.poll();
@@ -1172,6 +1256,7 @@ impl SessionState {
                 win.dirty.overlay = true;
             }
         }
+        self.update_blink();
         self.paint()?;
         if self.remaining() == 0 {
             self.quit = true;
@@ -1270,10 +1355,19 @@ fn changed(old: &RenderSnapshot, new: &RenderSnapshot, id: WindowId, overlay: bo
         || old.cell_metrics != new.cell_metrics
         || old.default_colors != new.default_colors
         || cursor(old) != cursor(new)
-        || (cursor(new).is_some()
-            && (old.mode_idx != new.mode_idx
-                || old.cursor_style_enabled != new.cursor_style_enabled
-                || old.mode_info != new.mode_info))
+        || (!Arc::ptr_eq(&old.multicursors, &new.multicursors)
+            && new
+                .surfaces
+                .iter()
+                .filter(on_window)
+                .any(|s| old.multicursor(s.winid) != new.multicursor(s.winid)))
+        || (old.cursor_style() != new.cursor_style()
+            && (cursor(new).is_some()
+                || new
+                    .surfaces
+                    .iter()
+                    .filter(on_window)
+                    .any(|s| new.multicursor(s.winid).is_some())))
         || (overlay && id == WindowId::MAIN && old.banner != new.banner)
         || (overlay
             && (popup(old) || popup(new))
@@ -1710,7 +1804,7 @@ impl Host {
     fn remaining(&self) -> u32 {
         self.sessions
             .iter()
-            .map(SessionState::remaining)
+            .map(|s| s.remaining().min(s.blink.remaining()))
             .min()
             .unwrap_or(INFINITE)
     }
@@ -2232,6 +2326,58 @@ fn run_daemon(
 mod tests {
     use super::*;
     use gui_core::input::GridSurface;
+    #[test]
+    fn blink_uses_mode_timing_and_restarts_visible() {
+        let mut blink = CursorBlink::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mode = ModeInfo {
+            blinkwait: 301,
+            blinkon: 207,
+            blinkoff: 103,
+            ..Default::default()
+        };
+        let timing = Some(&mode);
+        assert!(!blink.update(start, timing));
+        assert_eq!(blink.deadline, Some(at(301)));
+        assert!(!blink.update(at(300), timing));
+        assert!(blink.update(at(301), timing) && blink.hidden);
+        assert_eq!(blink.deadline, Some(at(404)));
+        assert!(blink.update(at(404), timing) && !blink.hidden);
+        assert_eq!(blink.deadline, Some(at(611)));
+        assert!(blink.update(at(611), timing));
+        blink.reset = true;
+        assert!(blink.update(at(612), timing) && !blink.hidden);
+        assert_eq!(blink.deadline, Some(at(913)));
+    }
+
+    #[test]
+    fn zero_or_missing_blink_time_cancels_wakeup() {
+        let mode = |blinkwait, blinkon, blinkoff| ModeInfo {
+            blinkwait,
+            blinkon,
+            blinkoff,
+            ..Default::default()
+        };
+        for disabled in [
+            None,
+            Some(&mode(0, 2, 3)),
+            Some(&mode(1, 0, 3)),
+            Some(&mode(1, 2, 0)),
+        ] {
+            let now = Instant::now();
+            let mut blink = CursorBlink {
+                hidden: true,
+                deadline: Some(now),
+                reset: false,
+            };
+            assert!(blink.update(now, disabled));
+            assert!(!blink.hidden);
+            assert_eq!(blink.remaining(), INFINITE);
+            assert!(!blink.update(now, disabled));
+        }
+    }
+
     #[test]
     fn idle_and_overlay_only_changes_do_not_redraw_the_base() {
         let main = WindowId::MAIN;

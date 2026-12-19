@@ -32,6 +32,15 @@ pub enum LuaMessage {
         seq: u64,
         error: Option<String>,
     },
+    MulticursorInit {
+        generation: u64,
+        tracking: u64,
+        visual: u64,
+    },
+    Multicursor {
+        generation: u64,
+        windows: Vec<MulticursorWindow>,
+    },
     ModeChanged {
         generation: u64,
         old_mode: String,
@@ -62,6 +71,8 @@ impl LuaMessage {
             Self::Grid { payload, .. } => payload["generation"].as_u64(),
             Self::CellWidths { generation, .. }
             | Self::CellWidthsApplied { generation, .. }
+            | Self::MulticursorInit { generation, .. }
+            | Self::Multicursor { generation, .. }
             | Self::ModeChanged { generation, .. }
             | Self::WindowDetach { generation, .. }
             | Self::WindowReattach { generation, .. }
@@ -78,6 +89,43 @@ fn dimension(v: &Value) -> Option<u32> {
     v.as_u64()
         .and_then(|n| u32::try_from(n).ok())
         .filter(|&n| n > 0)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MulticursorWindow {
+    pub win: i64,
+    pub total: u64,
+    pub above: u64,
+    pub below: u64,
+    pub follow: bool,
+    pub accent: Option<u32>,
+    pub cursor_text: Option<u32>,
+    /// Zero-based (row, column) cells relative to the window grid.
+    pub points: Vec<(usize, usize)>,
+}
+
+fn multicursor_window(w: &Value, payload: &Value) -> Option<MulticursorWindow> {
+    Some(MulticursorWindow {
+        win: w["win"].as_i64()?,
+        total: w["total"].as_u64()?,
+        above: w["above"].as_u64()?,
+        below: w["below"].as_u64()?,
+        follow: w["follow"].as_bool()?,
+        accent: payload["accent"].as_u64().and_then(|v| v.try_into().ok()),
+        cursor_text: payload["cursor_text"]
+            .as_u64()
+            .and_then(|v| v.try_into().ok()),
+        points: w["points"]
+            .as_array()?
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    p[0].as_u64()?.try_into().ok()?,
+                    p[1].as_u64()?.try_into().ok()?,
+                ))
+            })
+            .collect(),
+    })
 }
 
 /// Decode a Lua `rpcnotify`. Unknown methods return `None`.
@@ -97,6 +145,19 @@ pub fn decode_lua_notification(method: &str, params: &[Value]) -> Option<LuaMess
             generation: generation?,
             seq: p["seq"].as_u64()?,
             error: p["error"].as_str().map(str::to_owned),
+        },
+        "vima_multicursor_init" => LuaMessage::MulticursorInit {
+            generation: generation?,
+            tracking: p["tracking"].as_u64()?,
+            visual: p["visual"].as_u64()?,
+        },
+        "vima_multicursor" => LuaMessage::Multicursor {
+            generation: generation?,
+            windows: p["windows"]
+                .as_array()?
+                .iter()
+                .map(|w| multicursor_window(w, p))
+                .collect::<Option<_>>()?,
         },
         "vima_mode_changed" => LuaMessage::ModeChanged {
             generation: generation?,
@@ -139,7 +200,7 @@ pub fn decode_lua_request(method: &str, params: &[Value]) -> Option<LuaMessage> 
 
 /// Lua module sources embedded for connections whose server cannot read the
 /// local runtime-lua directory (WSL, SSH, an existing server).
-pub const EMBEDDED_MODULES: [(&str, &str); 5] = [
+pub const EMBEDDED_MODULES: [(&str, &str); 6] = [
     (
         "vima",
         include_str!("../../../../runtime-lua/lua/vima/init.lua"),
@@ -155,6 +216,10 @@ pub const EMBEDDED_MODULES: [(&str, &str); 5] = [
     (
         "vima.grid",
         include_str!("../../../../runtime-lua/lua/vima/grid.lua"),
+    ),
+    (
+        "vima.mcursor",
+        include_str!("../../../../runtime-lua/lua/vima/mcursor.lua"),
     ),
     (
         "vima.window",
@@ -222,6 +287,13 @@ pub fn attach_args(chan_id: u64, generation: u64, caps: Value, bootstrap: bool) 
         args.push(embedded_modules_arg());
     }
     vec![attach_script(bootstrap).into(), Value::Array(args)]
+}
+
+pub fn multicursor_start_call(generation: u64) -> Vec<Value> {
+    vec![
+        "require('vima.mcursor').start(...)".into(),
+        Value::Array(vec![generation.into()]),
+    ]
 }
 
 /// `nvim_exec_lua` params for `require('vima.cellwidths').apply()`: give the
@@ -444,6 +516,7 @@ mod tests {
                 "vima.browser",
                 "vima.cellwidths",
                 "vima.grid",
+                "vima.mcursor",
                 "vima.window"
             ]
         );

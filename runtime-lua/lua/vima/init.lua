@@ -126,6 +126,7 @@ function M._attach(chan_id, generation, caps)
 
   -- Window metadata for each grid's font, starting with a full snapshot.
   grid._setup_hooks(augroup, gen)
+  require("vima.mcursor").setup(M, augroup, gen)
 
   -- FR-4: Forward ModeChanged transitions so the GUI can auto-disable IME accurately.
   vim.api.nvim_create_autocmd("ModeChanged", {
@@ -157,6 +158,7 @@ end
 
 --- Clear attached state cleanly (used on disconnect or in tests).
 function M._detach()
+  require("vima.mcursor").stop()
   state.chan_id = nil
   state.caps = {}
   if state.augroup then

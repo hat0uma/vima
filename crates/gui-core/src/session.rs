@@ -221,6 +221,8 @@ pub struct RenderSnapshot {
     pub cursor: Option<GridCursor>,
     pub mode: String,
     pub mode_idx: usize,
+    /// Shared until Lua reports a change to the visible windows or their marks.
+    pub multicursors: Arc<[lua_bridge::MulticursorWindow]>,
     pub cursor_style_enabled: bool,
     pub mode_info: Arc<Vec<ModeInfo>>,
     pub popupmenu: Option<PopupmenuSurface>,
@@ -238,6 +240,46 @@ pub struct RenderSnapshot {
     /// every window's font is known and the automatic cell widths are
     /// applied (or not wanted). Until then a redraw is still startup work.
     pub lua_settled: bool,
+}
+
+impl RenderSnapshot {
+    pub fn cursor_style(&self) -> Option<&ModeInfo> {
+        self.mode_info
+            .get(self.mode_idx)
+            .filter(|_| self.cursor_style_enabled)
+    }
+
+    pub fn multicursor(&self, winid: Option<i64>) -> Option<&lua_bridge::MulticursorWindow> {
+        let win = winid?;
+        self.multicursors.iter().find(|w| w.win == win)
+    }
+}
+
+// win_extmark is incremental and has no removal event. Wake Lua once, then
+// rely on complete snapshots until the last cursor disappears.
+#[derive(Default)]
+struct MulticursorState {
+    namespaces: Option<[u64; 2]>,
+    watching: bool,
+    windows: Arc<[lua_bridge::MulticursorWindow]>,
+}
+
+impl MulticursorState {
+    fn start_if_needed(&mut self, namespace: u64, conn: &Connection) {
+        if self.watching || !self.namespaces.is_some_and(|ids| ids.contains(&namespace)) {
+            return;
+        }
+        self.watching = true;
+        conn.notify(
+            "nvim_exec_lua",
+            lua_bridge::multicursor_start_call(conn.generation),
+        );
+    }
+
+    fn update(&mut self, windows: Vec<lua_bridge::MulticursorWindow>) {
+        self.watching = !windows.is_empty();
+        self.windows = windows.into();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -856,6 +898,7 @@ struct Session {
     /// Attach with this size before the UI has measured its window.
     initial_hint: Option<(u32, u32)>,
     grid_cache: HashMap<u64, Arc<GridSnapshot>>,
+    multicursor: MulticursorState,
     grid_version: u64,
     latest: Arc<RenderSnapshot>,
     font_changes: Vec<(FontRole, FontSpec)>,
@@ -912,6 +955,7 @@ impl Session {
             size: None,
             initial_hint: hint.map(|h| (h.cols, h.rows)),
             grid_cache: HashMap::new(),
+            multicursor: MulticursorState::default(),
             grid_version: 0,
             latest: Arc::default(),
             font_changes: Vec::new(),
@@ -1236,6 +1280,18 @@ impl Session {
                     self.publish_lua_changes();
                 }
             }
+            LuaMessage::MulticursorInit {
+                tracking, visual, ..
+            } => {
+                self.multicursor.namespaces = Some([tracking, visual]);
+            }
+            LuaMessage::Multicursor { windows, .. } => {
+                self.multicursor.update(windows);
+                if self.latest.generation == generation && !self.grid.has_pending_redraw() {
+                    let snapshot = self.build_snapshot();
+                    self.publish_snapshot(snapshot);
+                }
+            }
             LuaMessage::ModeChanged { new_mode, .. } => self.on_mode(&new_mode),
             LuaMessage::WindowDetach {
                 winid,
@@ -1378,6 +1434,11 @@ impl Session {
                     listen_addr,
                     chan_config,
                 } => self.on_restart_event(listen_addr, chan_config),
+                RedrawEvent::WinExtmark { namespace } => {
+                    if let Some(conn) = &self.conn {
+                        self.multicursor.start_if_needed(namespace, conn);
+                    }
+                }
                 RedrawEvent::ModeChange { ref mode, .. } => {
                     let mode = mode.clone();
                     self.on_mode(&mode);
@@ -1660,6 +1721,7 @@ impl Session {
             cursor: self.grid.cursor,
             mode: self.grid.mode.clone(),
             mode_idx: self.grid.mode_idx,
+            multicursors: self.multicursor.windows.clone(),
             cursor_style_enabled: self.grid.cursor_style_enabled,
             mode_info: Arc::new(self.grid.styles.clone()),
             popupmenu,
@@ -1758,6 +1820,7 @@ impl Session {
         // Rebuild every association for the new server before it draws.
         self.grid = GridManager::default();
         self.grid_cache.clear();
+        self.multicursor = MulticursorState::default();
         self.lua_grid_synced = false;
         self.widths.on_connection();
         self.notice_banner = None;
