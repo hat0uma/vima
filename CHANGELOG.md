@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0](https://github.com/hat0uma/vima/compare/v0.5.0...v0.6.0) (2026-12-19)
+
+
+### Features
+
+* **browser:** close the focused standalone WebView with Ctrl+W ([277d0f8](https://github.com/hat0uma/vima/commit/277d0f89becd67e3031ef2a773490ece8ef855b8))
+
+
+### Bug Fixes
+
+* **browser:** close embedded and hidden WebViews on Neovim restart ([0d6443a](https://github.com/hat0uma/vima/commit/0d6443a2636536a376511a3e7fcbc2d41ea0b30d))
+
 ## [0.5.0](https://github.com/hat0uma/vima/compare/v0.4.0...v0.5.0) (2026-12-19)
 
 
