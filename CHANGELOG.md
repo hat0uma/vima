@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/hat0uma/vima/compare/v0.6.0...v0.6.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **renderer:** scale undercurl wave with cell metrics and render smooth spans ([0b6d514](https://github.com/hat0uma/vima/commit/0b6d514c4be392a4caf955dcd1b5e7bdafec4c7e))
+
 ## [0.6.0](https://github.com/hat0uma/vima/compare/v0.5.0...v0.6.0) (2026-12-19)
 
 
