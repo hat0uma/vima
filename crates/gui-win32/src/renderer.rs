@@ -1,3 +1,5 @@
+mod cursor;
+
 use crate::{
     dcomp::{GraphicsContext, StagedLayers, WindowSurface},
     dwrite::DirectWriteShaper,
@@ -105,6 +107,7 @@ impl View {
 
 pub struct Frame<'a> {
     pub snapshot: &'a RenderSnapshot,
+    pub cursors_visible: bool,
     pub view: View,
     pub preedit: &'a PreeditState,
     pub banner: Option<&'a StatusBanner>,
@@ -487,63 +490,8 @@ impl Renderer {
                     this.undercurl(span(start, end), cell, sp)?;
                     start = end;
                 }
-                if let Some(cursor) = snap
-                    .cursor
-                    .filter(|cur| cur.grid == grid.id && cur.row as usize == row)
-                    && let Some(c) = cells.get(cursor.col as usize)
-                {
-                    let col = cursor.col as usize;
-                    let wide = cells
-                        .get(col + 1)
-                        .is_some_and(|next| next.is_wide_continuation);
-                    let mut r = span(col, col + 1 + usize::from(wide));
-                    let info = snap
-                        .mode_info
-                        .get(snap.mode_idx)
-                        .filter(|_| snap.cursor_style_enabled);
-                    let pct = info.map_or(25, |m| m.cell_percentage.clamp(1, 100)) as f32 / 100.;
-                    let (fg, bg) = if let Some(m) = info.filter(|m| m.attr_id != 0) {
-                        let hl = snap.hl_table.resolve(m.attr_id);
-                        (hl.fg, hl.bg)
-                    } else {
-                        let hl = snap.hl_table.resolve(c.hl_id);
-                        (hl.bg, hl.fg)
-                    };
-                    match info.map(|m| m.cursor_shape.as_str()) {
-                        Some("vertical") => {
-                            r.width = (span(col, col + 1).width * pct).round().max(1.);
-                        }
-                        Some("horizontal") => {
-                            let h = (r.height * pct).round().max(1.);
-                            r.y = r.bottom() - h;
-                            r.height = h;
-                        }
-                        _ => {
-                            this.fill(r, bg)?;
-                            if !c.is_wide_continuation && c.text != " " {
-                                let hl = snap.hl_table.attr(c.hl_id);
-                                this.clip(r, |this| {
-                                    this.glyph(
-                                        point(r.x, y + cell.baseline),
-                                        &c.text,
-                                        grid.font_role,
-                                        FontStyle {
-                                            bold: hl.bold,
-                                            italic: hl.italic,
-                                        },
-                                        cell.dpi,
-                                        fg,
-                                    )
-                                    .map(|_| ())
-                                })?;
-                            }
-                            continue;
-                        }
-                    }
-                    this.fill(r, bg)?;
-                }
             }
-            Ok(())
+            this.cursors(f, grid, area)
         })?;
         if float {
             self.border(area, rgb(snap.default_colors.fg).with_alpha(90))?;

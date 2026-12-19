@@ -624,6 +624,7 @@ impl GridManager {
                     );
                 }
             }
+            E::WinExtmark { .. } => {} // Handled by the session before staging.
             E::WinViewport {
                 grid,
                 win,

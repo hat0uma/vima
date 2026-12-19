@@ -314,3 +314,85 @@ fn guifont_changes_are_measured_and_warm_starts_read_the_cache() {
     warm.quit();
     std::fs::remove_dir_all(&cache).unwrap();
 }
+
+#[test]
+fn builtin_multicursor_tracks_insert_scroll_and_clear() {
+    let mut s = Session::start(&[
+        "-c",
+        "call setline(1, repeat(['abc'], 40))",
+        "-c",
+        "set cursorline guicursor=n:block,i:ver25,a:blinkwait100-blinkoff450-blinkon450-Cursor/lCursor",
+        "-c",
+        "hi CursorLine guibg=#123457 | hi Cursor guibg=#ff1234 | hi MCursor guifg=#abcdef guibg=#123456",
+    ]);
+    s.frame("ready", |_| true);
+    if s.call("has", vec!["nvim-0.13".into()]) != Value::from(1) {
+        s.quit();
+        return;
+    }
+    let background = |snap: &RenderSnapshot| {
+        let g = window_grid(snap, FontRole::Editor).unwrap();
+        snap.hl_table.resolve(g.row(0)[0].hl_id).bg
+    };
+    s.lua("vim.api.nvim_win_set_cursor(0, {2,0})");
+    let plain = background(&s.frame("primary on second line", |snap| {
+        snap.cursor.is_some_and(|c| c.row == 1)
+    }));
+    // Match a mapping that leaves the tracking mark on the previous line.
+    s.lua(
+        "local ns = vim.api.nvim_create_namespace('nvim.multicursor')
+         vim.api.nvim_buf_set_extmark(0, ns, 0, 0, {})
+         vim.bo.follow = true",
+    );
+    let normal = s.frame(
+        "secondary block without a baked-in MCursor background",
+        |snap| {
+            snap.multicursors
+                .first()
+                .is_some_and(|w| w.points == [(0, 0)] && w.total == 1)
+                && background(snap) == plain
+        },
+    );
+    assert_eq!(normal.multicursors[0].accent, Some(0x123456));
+    assert_eq!(normal.multicursors[0].cursor_text, Some(0xabcdef));
+    s.lua("vim.api.nvim_input('i')");
+    s.frame("transparent secondary caret", |snap| {
+        snap.mode == "insert" && background(snap) == plain
+    });
+    s.lua("vim.api.nvim_input('z')");
+    s.frame("caret follows typing", |snap| {
+        snap.multicursors
+            .first()
+            .is_some_and(|w| w.points == [(0, 1)])
+    });
+    s.lua("vim.api.nvim_input('<Esc>')");
+    s.frame("restored block", |snap| {
+        snap.mode == "normal" && background(snap) == background(&normal)
+    });
+    s.lua("vim.api.nvim_input('G')");
+    s.frame("above viewport", |snap| {
+        snap.multicursors
+            .first()
+            .is_some_and(|w| w.above == 1 && w.points.is_empty())
+    });
+    s.lua("vim.api.nvim_input('<C-l>')");
+    s.frame("cleared", |snap| snap.multicursors.is_empty());
+    s.lua(
+        "assert(vim.api.nvim_get_hl_ns({winid=0}) <= 0)
+         assert(vim.api.nvim_get_hl(0,{name='MCursor'}).bg == 0x123456)",
+    );
+
+    // The next Q must wake the provider again without replacing plugin colors.
+    s.lua(
+        "local ns = vim.api.nvim_create_namespace('test.cursor.plugin')
+         vim.api.nvim_win_set_hl_ns(0, ns)
+         vim.api.nvim_input('Qk')",
+    );
+    s.frame("restarted on the last line", |snap| {
+        snap.multicursors
+            .first()
+            .is_some_and(|w| w.total == 1 && !w.points.is_empty())
+    });
+    s.lua("assert(vim.api.nvim_get_hl_ns({winid=0}) == vim.api.nvim_get_namespaces()['test.cursor.plugin'])");
+    s.quit();
+}
