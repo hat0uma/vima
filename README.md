@@ -311,6 +311,12 @@ local listener_id = browser.on(id, "*", function(ev) end)
 
 イベントは `User` autocmd としても発火します: `VimaBrowserNavigationStarting`, `VimaBrowserNavigationCompleted`, `VimaBrowserUrlChanged`, `VimaBrowserTitleChanged`, `VimaBrowserWebMessage`, `VimaBrowserClosed`, `VimaBrowserFocusChanged`, `VimaBrowserHistoryChanged`（`can_go_back` / `can_go_forward` 更新）, `VimaBrowserError`。フォーカス・URL・タイトル・履歴の変化時には statusline も自動で再描画されます。
 
+### 再起動時のブラウザ
+
+`:restart` / `:restart!` では閲覧中のページを残すため、埋め込みのペインとフロートは独立ウィンドウに移ります。非表示のブラウザバッファも対象です。すでに独立しているウィンドウはそのまま残ります。
+
+再起動すると、以前の Neovim との紐づけと Lua コールバックは失効します。残ったウィンドウは新しい Neovim の `:VimaBrowserClose` からは操作できません。閉じるにはそのウィンドウで `Ctrl+W` を押してください。ページを残す必要がなければ、再起動前に対象バッファで `:bd` を実行できます。
+
 ### ブラウザバッファのキーマップ設定例
 
 `:VimaBrowserDetach` で切り離したブラウザや、最初から独立ウィンドウで開いたブラウザは、フォーカス中に `Ctrl+W` で閉じられます。このキーは GUI 側で処理し、埋め込み中には適用しません。
