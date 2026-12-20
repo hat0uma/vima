@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/hat0uma/vima/compare/v0.6.1...v0.7.0) (2026-12-20)
+
+
+### Features
+
+* **renderer:** synchronize Neovim multicursors and guicursor blinking ([50a8472](https://github.com/hat0uma/vima/commit/50a847286759e7cc14d9d0494eec67634825205b))
+
 ## [0.6.1](https://github.com/hat0uma/vima/compare/v0.6.0...v0.6.1) (2026-12-19)
 
 
