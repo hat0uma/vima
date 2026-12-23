@@ -14,7 +14,7 @@ try {
     Copy-Item $Vima "$stage/bin/vima.exe"
     Copy-Item $License "$stage/Neovim-LICENSE.txt"
     Copy-Item README.md, LICENSE, THIRD-PARTY.md $stage
-    Copy-Item licenses, doc $stage -Recurse
+    Copy-Item licenses $stage -Recurse
     $patches = New-Item -ItemType Directory -Path "$stage/tools/neovim" -Force
     Copy-Item tools/neovim/terminal-width.patch $patches
     Copy-Item tools/context-menu.ps1 $stage
