@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/hat0uma/vima/compare/v0.7.1...v0.7.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **installer:** exclude .bat/.cmd and make file associations optional ([e5f7f1d](https://github.com/hat0uma/vima/commit/e5f7f1d0a6b82f35849e14e5b561acd0a5536cca))
+
 ## [0.7.1](https://github.com/hat0uma/vima/compare/v0.7.0...v0.7.1) (2026-12-24)
 
 

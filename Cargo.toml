@@ -4,7 +4,7 @@ members = ["crates/gui-platform", "crates/gui-core", "crates/gui-win32"]
 
 [workspace.package]
 edition = "2024"
-version = "0.7.1"
+version = "0.7.2"
 license = "MIT"
 
 [workspace.lints.cargo]
