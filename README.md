@@ -161,7 +161,48 @@ use_daemon = false
 ```
 
 - Neovim 側からは `vim.g.vima` で Vima 上での起動を判別できます。`'guifont'`（例: `UDEV Gothic,Symbols Nerd Font Mono:h14`）による動的なフォント変更にも対応しています。
-- 自動セル幅はユーザー自身の `setcellwidths()` 設定を優先し、`'listchars'` / `'fillchars'` に使われている文字は対象外とします。計測結果はフォントごとに `%LOCALAPPDATA%\vima\cellwidths-cache.txt` へキャッシュされ、標準 Neovim や WSL / SSH 先の Neovim には適用されません。
+
+## 文字幅とフォントの扱い
+
+日本語環境で Neovim を使う際、記号や丸数字などの East Asian Ambiguous 文字（`※`、`①`、`Ⅰ`、`℃`、`≒`、`─` など）には次のトレードオフがあります。
+
+- 既定の 1 セル幅（`ambiwidth=single`）のままだと、日本語フォントで 2 セル幅に描かれる文字が隣の文字と重なったり、カーソル位置がズレたりする。
+- `ambiwidth=double` や `setcellwidths()` で 2 セル幅にすると、今度は `:terminal` 内の TUI アプリ（標準幅前提で描画するツール）の罫線やレイアウトが崩れる。また、どの文字が広く描かれるかはフォントによって異なるため、手作業で維持するのが難しい。
+
+Vima はこの問題を次の仕組みで解決しています。
+
+### 1. エディタと `:terminal` の幅計算を分離（パッチ版 Neovim）
+
+同梱のパッチ版 Neovim（`tools/neovim/terminal-width.patch` / `has('term_ignore_cellwidths') == 1`）では、通常バッファ・UI と `:terminal` バッファで文字幅の計算を分けています。
+
+- **通常バッファ・UI**: `setcellwidths()` の設定に従って 2 セル幅でレイアウト・カーソル移動を行います。
+- **`:terminal` バッファ（および内蔵端末エミュレータ）**: `setcellwidths()` と `ambiwidth=double` を無視し、Unicode 標準幅のまま処理するため TUI のレイアウトが崩れません。
+
+描画フォント自体も `[font.editor]` と `[font.terminal]` で個別に設定できます。
+
+### 2. 実フォント計測による自動 `setcellwidths()`
+
+パッチ版 Neovim への接続時、Vima は現在使っている `[font.editor]`（フォールバックチェーン含む）でグリフの実際の送り幅を DirectWrite で計測し、Neovim に自動で `setcellwidths()` を適用します。
+
+- **計測対象**: Unicode East Asian Ambiguous 文字のうち `U+0100` 以降（Latin-1、結合文字、制御・書式文字、Nerd Font などの私用領域は除外）に `[cellwidths].include` を加え、`[cellwidths].exclude` を除いた文字。
+- **2 セル判定**: グリフの送り幅が **1.5 セルを超える**文字を 2 セル幅として登録します。
+- **起動性能とキャッシュ**: 初回計測は別スレッドで実行して起動描画を待たせず、結果はフォント（ファミリ・フォールバック・サイズ・候補範囲）ごとに `%LOCALAPPDATA%\vima\cellwidths-cache.txt` へキャッシュします。`'guifont'` による動的なフォント変更にも追従します。
+- **既存設定との共存**: 適用は `VimEnter` 後に行い、ユーザー自身が設定した `setcellwidths()` を常に優先します。`'listchars'` や `'fillchars'` に使われている文字はエラー（`E834` / `E835`）を避けるため自動で対象外にします。
+
+### 3. はみ出しグリフと適用されない環境
+
+- **セル幅は常に Neovim が決定**: GUI 側で勝手に可変幅にせず、Neovim のセル幅どおりに等幅配置します。Nerd Font アイコンなどの私用領域は 1 セルのままですが、セル幅を超えるグリフも切り詰めずにセル原点から描画します。
+- **適用されない環境**: `:terminal` 側を保護できないため、標準（無改造）の Neovim や WSL / SSH 先のリモート Neovim では自動 `setcellwidths()` を適用しません。
+
+### 4. カスタマイズ
+
+`config.toml` の `[cellwidths]` で動作を調整できます（`U+0080` 以降を指定可能。単一文字・`U+XXXX`・`..` による範囲指定に対応）。
+
+- `auto = false`: 自動計測・自動適用を無効化します。
+- `include = [...]`: Ambiguous 以外の文字も**計測対象に追加**します（エディタフォントで 1.5 セルを超える場合のみ 2 セル化されます）。
+- `exclude = [...]`: エディタフォントが広く描いても 2 セル化しない文字を指定します。
+
+フォントの実測にかかわらず特定の文字幅を強制したい場合は、Neovim 側で直接 `vim.fn.setcellwidths(...)` を設定してください（ユーザー設定が自動計測より優先されます）。
 
 ## Neovim コマンドと内蔵ブラウザ
 
