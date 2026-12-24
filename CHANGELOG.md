@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/hat0uma/vima/compare/v0.7.0...v0.7.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **ci:** skip release-please PR creation when creating a draft release ([a91d666](https://github.com/hat0uma/vima/commit/a91d666669e03484a535a057f96283704923f610))
+
 ## [0.7.0](https://github.com/hat0uma/vima/compare/v0.6.1...v0.7.0) (2026-12-20)
 
 
