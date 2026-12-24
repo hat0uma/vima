@@ -33,10 +33,13 @@ japanese.AddPath=ユーザーの PATH に Vima の bin フォルダーを追加�
 english.AddPath=Add Vima's bin directory to the user PATH
 japanese.PathError=ユーザーの PATH を変更できませんでした。
 english.PathError=Could not update the user PATH.
+japanese.AssociateWithFiles=サポートされているファイルの種類のエディターとして Vima を登録する
+english.AssociateWithFiles=Register Vima as an editor for supported file types
 
 [Tasks]
 Name: "menu"; Description: "{cm:Menu}"
 Name: "addpath"; Description: "{cm:AddPath}"
+Name: "associatewithfiles"; Description: "{cm:AssociateWithFiles}"
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -55,16 +58,18 @@ Root: HKCU; Subkey: "{#AppKey}\DefaultIcon"; ValueType: string; ValueData: """{a
 Root: HKCU; Subkey: "{#AppKey}\shell"; Flags: uninsdeletekeyifempty
 Root: HKCU; Subkey: "{#AppKey}\shell\open"; Flags: uninsdeletekeyifempty
 Root: HKCU; Subkey: "{#AppKey}\shell\open\command"; ValueType: string; ValueData: "{#OpenCommand}"; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKCU; Subkey: "{#ProgKey}"; ValueType: string; ValueData: "Vima Text Document"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "{#ProgKey}\DefaultIcon"; ValueType: string; ValueData: """{app}\explorer\Vima.ico"",0"
-Root: HKCU; Subkey: "{#ProgKey}\shell\open\command"; ValueType: string; ValueData: "{#OpenCommand}"
+Root: HKCU; Subkey: "{#ProgKey}"; ValueType: string; ValueData: "Vima Text Document"; Flags: uninsdeletekey; Tasks: associatewithfiles
+Root: HKCU; Subkey: "{#ProgKey}\DefaultIcon"; ValueType: string; ValueData: """{app}\explorer\Vima.ico"",0"; Tasks: associatewithfiles
+Root: HKCU; Subkey: "{#ProgKey}\shell\open\command"; ValueType: string; ValueData: "{#OpenCommand}"; Tasks: associatewithfiles
 
-#define Types "txt md markdown rst log csv tsv json jsonc yaml yml toml xml ini cfg conf env lua vim rs c h cpp hpp cs go java py rb php js jsx ts tsx html css scss sql sh ps1 bat cmd"
+; Exclude executable script extensions (.bat, .cmd) so double-click execution stays intact;
+; edit those via the "*" Explorer context menu instead.
+#define Types "txt md markdown rst log csv tsv json jsonc yaml yml toml xml ini cfg conf env lua vim rs c h cpp hpp cs go java py rb php js jsx ts tsx html css scss sql sh ps1"
 #sub RegisterType
   #define Ext "." + Copy(Types, 1, Pos(" ", Types) - 1)
-  Root: HKCU; Subkey: "{#AppKey}\SupportedTypes"; ValueType: string; ValueName: "{#Ext}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-  Root: HKCU; Subkey: "Software\Classes\{#Ext}"; Flags: uninsdeletekeyifempty
-  Root: HKCU; Subkey: "Software\Classes\{#Ext}\OpenWithProgids"; ValueType: string; ValueName: "Vima.Text"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+  Root: HKCU; Subkey: "{#AppKey}\SupportedTypes"; ValueType: string; ValueName: "{#Ext}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: associatewithfiles
+  Root: HKCU; Subkey: "Software\Classes\{#Ext}"; Flags: uninsdeletekeyifempty; Tasks: associatewithfiles
+  Root: HKCU; Subkey: "Software\Classes\{#Ext}\OpenWithProgids"; ValueType: string; ValueName: "Vima.Text"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: associatewithfiles
 #endsub
 #for {Types = Types + " "; Len(Types) > 0; Types = Copy(Types, Pos(" ", Types) + 1)} RegisterType
 
